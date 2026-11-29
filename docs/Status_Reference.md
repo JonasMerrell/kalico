@@ -698,6 +698,10 @@ The following informatin is available in the
   lane. The tool number for a specified lane can be accessed with
   `tool_map[<lane index>]`.
 - `selector_homed`: Whether or not the selector axis is homed.
+- `bowden_encoder_distance`: Filament distance (in mm, both
+  directions added up) the bowden encoder has seen since startup, or
+  None if `bowden_encoder_pin` is not set. A macro can compare it
+  before and after a move.
 
 ## virtual_sdcard
 

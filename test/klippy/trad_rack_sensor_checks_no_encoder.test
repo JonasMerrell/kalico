@@ -1,0 +1,4 @@
+# toolhead_load_retries needs bowden_encoder_pin
+DICTIONARY atmega2560.dict
+CONFIG trad_rack_sensor_checks_no_encoder.cfg
+SHOULD_FAIL
