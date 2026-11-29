@@ -244,6 +244,17 @@ class TradRack:
             raise config.error(
                 "print_runout_tail requires toolhead_fil_sensor_pin"
             )
+        self.unload_requires_heat = config.getboolean(
+            "unload_requires_heat", True
+        )
+        if not self.unload_requires_heat and not (
+            self.toolhead_fil_endstops and self.unload_with_toolhead_sensor
+        ):
+            raise config.error(
+                "unload_requires_heat: False requires toolhead_fil_sensor_pin"
+                " and unload_with_toolhead_sensor, so that an incomplete cut"
+                " can be detected"
+            )
         self.tail_purge_speed = config.getfloat(
             "tail_purge_speed", default=4.0, above=0.0
         )
@@ -1982,8 +1993,17 @@ class TradRack:
         # notify toolhead unload started
         self.printer.send_event("trad_rack:unload_started")
 
-        # wait for heater temp if needed
-        self._wait_for_heater_temp(gcmd, min_temp, exact_temp)
+        # wait for heater temp if needed. With unload_requires_heat: False
+        # (a filament cutter in pre_unload_gcode) the unload needs no molten
+        # plastic, so it only heats when a temperature is passed explicitly.
+        # A cold hotend then keeps the extruder still: the cut stub frozen in
+        # the nozzle stays in its gears and only the cut-off piece above it is
+        # pulled out.
+        cold = False
+        if self._unload_needs_heat(min_temp, exact_temp):
+            self._wait_for_heater_temp(gcmd, min_temp, exact_temp)
+        else:
+            cold = not self._extruder_can_extrude()
 
         # sync filament driver to extruder for pre-unload custom gcode
         if sync:
@@ -2005,35 +2025,28 @@ class TradRack:
         # lower servo
         self._lower_servo(True)
 
-        # sync extruder to filament driver
+        # sync extruder to filament driver (not when cold, see above)
         self.tr_toolhead.wait_moves()
-        self.extruder_sync_manager.sync_extruder_to_fil_driver()
+        if not cold:
+            self.extruder_sync_manager.sync_extruder_to_fil_driver()
 
         # move filament until toolhead sensor is untriggered
         if self.unload_with_toolhead_sensor and self.toolhead_fil_endstops:
-            pos = self.tr_toolhead.get_position()
-            pos[1] -= self.fil_homing_lengths["unload toolhead"]
-            hmove = HomingMove(
-                self.printer,
-                self.toolhead_fil_endstops,
-                self.tr_toolhead,
-                gcmd,
-            )
             try:
-                hmove.homing_move(
-                    pos, self.toolhead_sense_speed, triggered=False
-                )
+                self._unload_past_toolhead_sensor(gcmd)
             except self.printer.command_error:
-                self._raise_servo()
-                self.extruder_sync_manager.unsync()
                 logging.warning(
                     "trad_rack: Toolhead sensor homing move failed",
                     exc_info=True,
                 )
-                raise self.printer.command_error(
-                    "Failed to unload toolhead. Toolhead sensor still triggered"
-                    " after full movement"
-                )
+                if not cold:
+                    self._raise_servo()
+                    self.extruder_sync_manager.unsync()
+                    raise self.printer.command_error(
+                        "Failed to unload toolhead. Toolhead sensor still"
+                        " triggered after full movement"
+                    )
+                self._retry_unload_hot(gcmd, min_temp, exact_temp)
 
         # get filament out of the extruder
         self._reset_fil_driver()
@@ -2088,6 +2101,59 @@ class TradRack:
 
         # notify toolhead unload complete
         self.printer.send_event("trad_rack:unload_complete")
+
+    def _unload_needs_heat(self, min_temp=0.0, exact_temp=0.0):
+        return self.unload_requires_heat or min_temp > 0.0 or exact_temp > 0.0
+
+    def _extruder_can_extrude(self):
+        return self.toolhead.get_extruder().get_heater().can_extrude
+
+    def _unload_past_toolhead_sensor(self, gcmd):
+        pos = self.tr_toolhead.get_position()
+        pos[1] -= self.fil_homing_lengths["unload toolhead"]
+        hmove = HomingMove(
+            self.printer,
+            self.toolhead_fil_endstops,
+            self.tr_toolhead,
+            gcmd,
+        )
+        hmove.homing_move(pos, self.toolhead_sense_speed, triggered=False)
+
+    def _retry_unload_hot(self, gcmd, min_temp=0.0, exact_temp=0.0):
+        # the cold unload pulled the filament driver's full homing distance
+        # and the toolhead sensor still sees filament: most likely the cut
+        # did not go all the way through and the filament is still joined to
+        # the stub frozen in the nozzle. Heat up and unload as usual instead.
+        self.gcode.respond_info(
+            "Toolhead sensor still triggered after the unheated unload (the"
+            " cut may be incomplete). Heating the hotend and retrying."
+        )
+        try:
+            self._wait_for_heater_temp(gcmd, min_temp, exact_temp)
+        except self.printer.command_error:
+            self._raise_servo()
+            raise self.printer.command_error(
+                "Failed to unload toolhead without heating: toolhead sensor"
+                " still triggered, the cut may be incomplete, and no hotend"
+                " temperature is known to retry hot. Check the cutter, then"
+                " retry with TR_UNLOAD_TOOLHEAD MIN_TEMP=<temp> (or set a"
+                " temperature with M109 first)."
+            )
+        self.tr_toolhead.wait_moves()
+        self.extruder_sync_manager.sync_extruder_to_fil_driver()
+        try:
+            self._unload_past_toolhead_sensor(gcmd)
+        except self.printer.command_error:
+            self._raise_servo()
+            self.extruder_sync_manager.unsync()
+            logging.warning(
+                "trad_rack: Toolhead sensor homing move failed after heating",
+                exc_info=True,
+            )
+            raise self.printer.command_error(
+                "Failed to unload toolhead. Toolhead sensor still triggered"
+                " after full movement, also after heating the hotend"
+            )
 
     def _send_pause(self, gcmd):
         pause_resume = self.printer.lookup_object("pause_resume")

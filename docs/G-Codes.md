@@ -2205,7 +2205,11 @@ temperature target may be used instead if it is higher than
 [tr_last_heater_target](https://github.com/Annex-Engineering/TradRack/blob/main/docs/kalico/Save_Variables.md)
 may be used. If `EXACT_TEMP` is specified, the extruder will be heated
 to `EXACT_TEMP` before unloading/loading, regardless of any other
-temperature setting.
+temperature setting. With `unload_requires_heat: False` in the
+[trad_rack config section](Config_Reference.md#trad_rack), the
+extruder is only heated if `MIN_TEMP` or `EXACT_TEMP` is specified
+(or if the toolhead sensor is still triggered after an unheated
+unload, which points to an incomplete cut).
 
 #### TR_SERVO_DOWN
 `TR_SERVO_DOWN [FORCE=<0|1>]`: Moves the servo to bring the drive gear

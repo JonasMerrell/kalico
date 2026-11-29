@@ -6950,6 +6950,25 @@ toolhead_unload_length:
 #   sensor is still triggered. The default is the larger of the
 #   calibrated bowden load and unload lengths plus
 #   bowden_load_homing_dist.
+#unload_requires_heat: True
+#   Whether unloading the toolhead heats the hotend first. Set this to
+#   False if pre_unload_gcode cuts the filament (a toolhead filament
+#   cutter above the extruder gears): the unload then needs no molten
+#   plastic, so TR_UNLOAD_TOOLHEAD and the unload of a toolchange or
+#   runout only heat if MIN_TEMP or EXACT_TEMP is passed. If the hotend
+#   is below min_extrude_temp, the extruder is not moved during the
+#   unload; only the filament driver pulls the cut-off filament out,
+#   and the stub below the cut stays in the extruder for the next load
+#   to push through. If the toolhead sensor is still triggered after
+#   the full unload move (an incomplete cut), the hotend is heated to
+#   the current target or tr_last_heater_target and the unload is
+#   retried with the extruder moving, as with heating enabled; with
+#   no known temperature it stops with an error instead. Loads (and
+#   so a toolchange, which heats before its unload) and purging a
+#   run-out tail (see print_runout_tail) still heat as usual.
+#   pre_unload_gcode must not move the extruder when the hotend is
+#   cold. Requires toolhead_fil_sensor_pin and
+#   unload_with_toolhead_sensor. The default is True.
 #user_wait_time: 15
 #   Time (in seconds) to wait for the user to take an action
 #   before continuing automatically. If set to -1, Trad Rack will wait
