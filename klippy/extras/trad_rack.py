@@ -255,6 +255,55 @@ class TradRack:
                 " and unload_with_toolhead_sensor, so that an incomplete cut"
                 " can be detected"
             )
+
+        # lane change sensor checks (all off unless configured)
+        encoder_pin = config.get("bowden_encoder_pin", None)
+        if encoder_pin is not None:
+            self.bowden_encoder = TradRackBowdenEncoder(config, encoder_pin)
+        else:
+            self.bowden_encoder = None
+        self.encoder_min_ratio = config.getfloat(
+            "bowden_encoder_min_ratio", 0.5, above=0.0, maxval=1.0
+        )
+        self.encoder_blind_length = config.getfloat(
+            "bowden_encoder_blind_length", 0.0, minval=0.0
+        )
+        self.encoder_min_check_length = config.getfloat(
+            "bowden_encoder_min_check_length", 10.0, minval=0.0
+        )
+        self.encoder_settle_time = config.getfloat(
+            "bowden_encoder_settle_time", 0.1, minval=0.0
+        )
+        self.bowden_switch_name = config.get("bowden_switch_sensor", None)
+        self.bowden_switch = None
+        self.belay_name = config.get("belay", None)
+        self.belay = None
+        self.belay_max_stuck_distance = config.getfloat(
+            "belay_max_stuck_distance", 0.0, minval=0.0
+        )
+        self.check_toolhead_clear_before_load = config.getboolean(
+            "check_toolhead_clear_before_load", False
+        )
+        if self.check_toolhead_clear_before_load and not (
+            self.toolhead_fil_endstops
+        ):
+            raise config.error(
+                "check_toolhead_clear_before_load requires"
+                " toolhead_fil_sensor_pin"
+            )
+        self.toolhead_load_retries = config.getint(
+            "toolhead_load_retries", 0, minval=0, maxval=3
+        )
+        if self.toolhead_load_retries and self.bowden_encoder is None:
+            raise config.error(
+                "toolhead_load_retries requires bowden_encoder_pin (a retry is"
+                " only made when the encoder shows the filament got stuck)"
+            )
+        self.belay_watch = None
+        self.belay_fault = None
+        self.tail_purge_chunk = config.getfloat(
+            "tail_purge_check_length", 50.0, above=0.0
+        )
         self.tail_purge_speed = config.getfloat(
             "tail_purge_speed", default=4.0, above=0.0
         )
@@ -330,6 +379,9 @@ class TradRack:
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command(
             "_TR_LOAD_SAVED_STATE", self._load_saved_state
+        )
+        self.gcode.register_command(
+            "_TR_HANDLE_BELAY_STUCK", self._handle_belay_stuck_cmd
         )
         self.gcode.register_command("_TR_HANDLE_RUNOUT", self._handle_runout)
         self.gcode.register_command(
@@ -467,6 +519,33 @@ class TradRack:
                 "[save_variables] is required for trad_rack"
             )
         self.variables = save_variables.allVariables
+        if self.bowden_switch_name is not None:
+            name = "filament_switch_sensor " + self.bowden_switch_name
+            self.bowden_switch = self.printer.lookup_object(name, None)
+            if self.bowden_switch is None:
+                raise self.printer.config_error(
+                    "trad_rack: bowden_switch_sensor: no [%s] section" % name
+                )
+        if self.belay_name is not None:
+            name = "belay " + self.belay_name
+            self.belay = self.printer.lookup_object(name, None)
+            if self.belay is None:
+                raise self.printer.config_error(
+                    "trad_rack: belay: no [%s] section" % name
+                )
+            if self.belay_max_stuck_distance:
+                self.belay_watch = TradRackBelayWatch(
+                    self.printer,
+                    self.belay,
+                    self.belay_max_stuck_distance,
+                    self._handle_belay_stuck,
+                )
+                self.printer.register_event_handler(
+                    "trad_rack:synced_to_extruder", self._start_belay_watch
+                )
+                self.printer.register_event_handler(
+                    "trad_rack:unsyncing_from_extruder", self.belay_watch.stop
+                )
 
     def handle_ready(self):
         self.gcode.run_script("_TR_LOAD_SAVED_STATE")
@@ -627,8 +706,35 @@ class TradRack:
             self._raise_servo()
             self.tr_toolhead.wait_moves()
             self.extruder_sync_manager.sync_extruder_to_fil_driver()
+            try:
+                self._purge_tail_moves(lane, length, gcmd)
+            except self.printer.command_error:
+                self.extruder_sync_manager.unsync()
+                if self.toolhead_tail_sensor is not None:
+                    self.toolhead_tail_sensor.set_active(True)
+                logging.warning(
+                    "trad_rack: Tail purge homing move failed", exc_info=True
+                )
+                raise
+        self._end_tail(gcmd)
+        self.gcode.respond_info("Lane {} purged".format(lane))
+
+    def _purge_tail_moves(self, lane, length, gcmd):
+        # push until the toolhead sensor clears. With a bowden encoder and
+        # switch, push in steps: while the tail is still at the switch the
+        # encoder has to see it move, so a stub stuck in the toolhead stops
+        # the purge after one step instead of purging into nothing.
+        check = (
+            self.bowden_encoder is not None and self.bowden_switch is not None
+        )
+        step = self.tail_purge_chunk if check else length
+        done = 0.0
+        while done < length:
+            move = min(step, length - done)
+            at_switch = self._bowden_switch_present()
+            mark = self._encoder_mark()
             pos = self.tr_toolhead.get_position()
-            pos[1] += length
+            pos[1] += move
             hmove = HomingMove(
                 self.printer,
                 self.toolhead_fil_endstops,
@@ -637,19 +743,27 @@ class TradRack:
             )
             try:
                 hmove.homing_move(pos, self.tail_purge_speed, triggered=False)
+                return
             except self.printer.command_error:
-                self.extruder_sync_manager.unsync()
-                if self.toolhead_tail_sensor is not None:
-                    self.toolhead_tail_sensor.set_active(True)
-                logging.warning(
-                    "trad_rack: Tail purge homing move failed", exc_info=True
-                )
-                raise self.printer.command_error(
-                    "Failed to purge the rest of lane {}: toolhead sensor"
-                    " still triggered after {:.0f} mm".format(lane, length)
-                )
-        self._end_tail(gcmd)
-        self.gcode.respond_info("Lane {} purged".format(lane))
+                pass
+            done += move
+            if check and at_switch:
+                shortfall = self._encoder_shortfall(mark, move)
+                if shortfall is not None:
+                    raise self.printer.command_error(
+                        self._encoder_error(
+                            lane,
+                            "the purge of the run-out tail",
+                            shortfall,
+                            "Something is stuck in the toolhead (a stub or a"
+                            " clog) or the extruder is slipping; stopped after"
+                            " {:.0f} mm.".format(done),
+                        )
+                    )
+        raise self.printer.command_error(
+            "Failed to purge the rest of lane {}: toolhead sensor"
+            " still triggered after {:.0f} mm".format(lane, length)
+        )
 
     # gcode commands
     cmd_TR_HOME_help = "Home Trad Rack's selector"
@@ -1570,6 +1684,10 @@ class TradRack:
                     )
                     raise SelectorNotHomedError("Failed to home selector")
 
+        # the toolhead and bowden must be empty before the new lane goes in
+        self._check_toolhead_clear(lane)
+        self._check_belay_relaxed(lane)
+
         # notify toolhead load started
         self.printer.send_event("trad_rack:load_started")
 
@@ -1620,6 +1738,7 @@ class TradRack:
         else:
             speed = self.spool_pull_speed
         reached_sensor_early = True
+        mark = self._encoder_mark()
         if self.load_with_toolhead_sensor and self.toolhead_fil_endstops:
             hmove = HomingMove(
                 self.printer,
@@ -1638,44 +1757,40 @@ class TradRack:
         self.tr_toolhead.move(pos, speed)
         base_length = pos[1] - move_start
 
+        # the filament must have reached the bowden switch and moved past
+        # the encoder
+        shortfall = self._encoder_shortfall(
+            mark, base_length, blind=self.encoder_blind_length
+        )
+        if shortfall is not None:
+            self._fail_load(
+                lane,
+                self._encoder_error(
+                    lane,
+                    "the bowden load",
+                    shortfall,
+                    "The filament is stuck or tangled, or the Trad Rack drive"
+                    " gear is slipping.",
+                ),
+            )
+        if self._bowden_switch_present() is False:
+            self._fail_load(
+                lane,
+                "Lane {lane}: the bowden filament switch did not see the"
+                " filament after the bowden load ({length:.0f} mm). The"
+                " filament did not get past the selector (or it broke).".format(
+                    lane=lane, length=base_length
+                ),
+            )
+
         # sync extruder to filament driver
         self.tr_toolhead.wait_moves()
         self.extruder_sync_manager.sync_extruder_to_fil_driver()
 
         # move filament until toolhead sensor is triggered
         if self.load_with_toolhead_sensor and self.toolhead_fil_endstops:
-            pos = self.tr_toolhead.get_position()
-            move_start = pos[1]
-            pos[1] += self.fil_homing_lengths["bowden load"]
-            hmove = HomingMove(
-                self.printer,
-                self.toolhead_fil_endstops,
-                self.tr_toolhead,
-                gcmd,
-            )
-            try:
-                trigpos = hmove.homing_move(
-                    pos, self.toolhead_sense_speed, probe_pos=True
-                )
-            except self.printer.command_error:
-                self._raise_servo()
-                self.extruder_sync_manager.unsync()
-                self.gcode.respond_info(
-                    "Failed to load toolhead from lane {lane} (no trigger on"
-                    " toolhead sensor). Please either pull the filament in lane"
-                    " {lane} out of the toolhead and selector or use"
-                    " TR_UNLOAD_TOOLHEAD. Then use TR_RESUME to reload lane"
-                    " {lane} and retry.".format(lane=str(lane))
-                )
-                self.retry_lane = lane
-                logging.warning(
-                    "trad_rack: Toolhead sensor homing move failed",
-                    exc_info=True,
-                )
-                raise TradRackLoadError(
-                    "Failed to load toolhead. No trigger on toolhead sensor"
-                    " after full movement"
-                )
+            move_start = self.tr_toolhead.get_position()[1]
+            trigpos = self._load_to_toolhead_sensor(lane, gcmd)
 
             # update bowden_load_length
             length = (
@@ -1710,6 +1825,7 @@ class TradRack:
 
         # finish loading filament into extruder
         self._reset_fil_driver()
+        hotend_mark = self._encoder_mark()
         pos = self.tr_toolhead.get_position()
         pos[1] += extruder_load_length
         self.tr_toolhead.move(pos, self.extruder_load_speed)
@@ -1747,6 +1863,27 @@ class TradRack:
             if servo_delay:
                 self.tr_toolhead.dwell(servo_delay)
 
+        # the extruder gears must have taken the filament: with a jam or a
+        # stuck stub both drives slip and nothing moves at the encoder. Stop
+        # here instead of purging into nothing.
+        shortfall = self._encoder_shortfall(
+            hotend_mark, extruder_load_length + hotend_load_length
+        )
+        if shortfall is not None:
+            self.extruder_sync_manager.unsync()
+            self._fail_load(
+                lane,
+                self._encoder_error(
+                    lane,
+                    "the extruder and hotend load",
+                    shortfall,
+                    "The extruder did not take the filament: jam, clogged"
+                    " nozzle, stuck stub or slipping extruder gears. Nothing"
+                    " was purged. Fix it and unload (TR_UNLOAD_TOOLHEAD)"
+                    " before TR_RESUME.",
+                ),
+            )
+
         # set active lane
         self._set_active_lane(lane, gcmd)
 
@@ -1765,9 +1902,40 @@ class TradRack:
             self._save_heater_target(target_temp=save_temp, gcmd=gcmd)
 
         # run post-load custom gcode
+        purge_mark = self._encoder_mark()
+        if purge_mark is not None:
+            purge_start = self._extruder_position()
         self.post_load_macro.run_gcode(gcmd)
         self.toolhead.wait_moves()
         self.tr_toolhead.wait_moves()
+
+        # a purge in post_load_gcode must move filament at the encoder too
+        if purge_mark is not None:
+            shortfall = self._encoder_shortfall(
+                purge_mark, self._extruder_position() - purge_start
+            )
+            if shortfall is not None:
+                self._set_active_lane(None, gcmd)
+                self._raise_servo()
+                self.tr_toolhead.wait_moves()
+                self.extruder_sync_manager.unsync()
+                self._fail_load(
+                    lane,
+                    self._encoder_error(
+                        lane,
+                        "the purge in post_load_gcode",
+                        shortfall,
+                        "The extruder is slipping or the nozzle is blocked."
+                        " Fix it and unload (TR_UNLOAD_TOOLHEAD) before"
+                        " TR_RESUME.",
+                    ),
+                )
+        if self.belay_fault is not None:
+            self._set_active_lane(None, gcmd)
+            self._raise_servo()
+            self.tr_toolhead.wait_moves()
+            self.extruder_sync_manager.unsync()
+            self._check_belay_fault(lane)
 
         # restore gcode state
         gcmd.run_script(
@@ -2032,6 +2200,7 @@ class TradRack:
 
         # move filament until toolhead sensor is untriggered
         if self.unload_with_toolhead_sensor and self.toolhead_fil_endstops:
+            mark = self._encoder_mark()
             try:
                 self._unload_past_toolhead_sensor(gcmd)
             except self.printer.command_error:
@@ -2039,6 +2208,7 @@ class TradRack:
                     "trad_rack: Toolhead sensor homing move failed",
                     exc_info=True,
                 )
+                self._report_stuck_pull(mark)
                 if not cold:
                     self._raise_servo()
                     self.extruder_sync_manager.unsync()
@@ -2063,6 +2233,7 @@ class TradRack:
         pos = self.tr_toolhead.get_position()
         move_start = pos[1]
         pos[1] -= self.bowden_unload_length
+        mark = self._encoder_mark()
         hmove = HomingMove(
             self.printer, self.fil_driver_endstops, self.tr_toolhead, gcmd
         )
@@ -2079,6 +2250,23 @@ class TradRack:
             reached_sensor_early = False
         self.tr_toolhead.move(pos, self.buffer_pull_speed)
 
+        # the bowden encoder must have seen the pull (up to where the end of
+        # the filament passed it)
+        shortfall = self._encoder_shortfall(
+            mark, move_start - pos[1], blind=self.encoder_blind_length
+        )
+        if shortfall is not None:
+            self._raise_servo()
+            raise self.printer.command_error(
+                self._encoder_error(
+                    self.curr_lane,
+                    "the bowden unload",
+                    shortfall,
+                    "The filament is stuck in the bowden or the Trad Rack"
+                    " drive gear is slipping.",
+                )
+            )
+
         # unload selector
         mark_calibrated = not (
             self.bowden_unload_calibrated or reached_sensor_early
@@ -2086,6 +2274,17 @@ class TradRack:
         self._unload_selector(
             move_start - pos[1], mark_calibrated, eject, gcmd=gcmd
         )
+
+        # the filament is back in its module, so the bowden must be empty
+        if self._bowden_switch_present():
+            raise self.printer.command_error(
+                "Lane {lane}: the bowden filament switch still reads filament"
+                " after the unload. A piece of filament is probably left in"
+                " the bowden or toolhead (broken filament or incomplete cut)."
+                " Remove it before loading.".format(
+                    lane=self._lane_name(self.curr_lane)
+                )
+            )
 
         # note that the current lane's buffer has been filled
         if self.curr_lane is not None:
@@ -2118,6 +2317,25 @@ class TradRack:
             gcmd,
         )
         hmove.homing_move(pos, self.toolhead_sense_speed, triggered=False)
+
+    def _report_stuck_pull(self, mark):
+        # say what the bowden encoder saw while the toolhead sensor stayed
+        # triggered
+        if self.bowden_encoder is None or mark is None:
+            return
+        pull = self.fil_homing_lengths["unload toolhead"]
+        if self._encoder_shortfall(mark, pull) is not None:
+            self.gcode.respond_info(
+                "The bowden encoder saw no filament motion during the pull: the"
+                " filament is held in the toolhead (incomplete cut or stuck"
+                " filament) or the Trad Rack drive gear is slipping."
+            )
+        else:
+            self.gcode.respond_info(
+                "The filament moved at the bowden encoder, but the toolhead"
+                " sensor still reads filament: a loose piece is in the"
+                " toolhead, or the sensor is stuck."
+            )
 
     def _retry_unload_hot(self, gcmd, min_temp=0.0, exact_temp=0.0):
         # the cold unload pulled the filament driver's full homing distance
@@ -2154,6 +2372,216 @@ class TradRack:
                 "Failed to unload toolhead. Toolhead sensor still triggered"
                 " after full movement, also after heating the hotend"
             )
+
+    # lane change sensor checks
+    def _encoder_mark(self):
+        if self.bowden_encoder is None:
+            return None
+        return self.bowden_encoder.edges
+
+    def _encoder_shortfall(self, mark, moved, blind=0.0):
+        # compare the filament the bowden encoder saw since mark with the
+        # distance the filament was commanded to move there. Returns None if
+        # it is fine (or can't be checked), else (seen, expected) in mm.
+        # blind: part of the move during which the filament end was between
+        # the selector and the encoder (so the encoder couldn't see it).
+        if self.bowden_encoder is None or mark is None:
+            return None
+        self.tr_toolhead.wait_moves()
+        if self.encoder_settle_time:
+            self.reactor.pause(
+                self.reactor.monotonic() + self.encoder_settle_time
+            )
+        expected = max(0.0, abs(moved) - blind)
+        if expected * self.encoder_min_ratio < self.encoder_min_check_length:
+            return None
+        seen = self.bowden_encoder.distance_since(mark)
+        if seen >= expected * self.encoder_min_ratio:
+            return None
+        return seen, expected
+
+    def _encoder_error(self, lane, step, shortfall, cause):
+        seen, expected = shortfall
+        return (
+            "Lane {lane}: the filament did not move at the bowden encoder"
+            " during {step} (saw {seen:.0f} mm, expected about {expected:.0f}"
+            " mm). {cause}".format(
+                lane=self._lane_name(lane),
+                step=step,
+                seen=seen,
+                expected=expected,
+                cause=cause,
+            )
+        )
+
+    def _lane_name(self, lane):
+        return "?" if lane is None else str(lane)
+
+    def _bowden_switch_present(self):
+        if self.bowden_switch is None:
+            return None
+        return bool(self.bowden_switch.runout_helper.filament_present)
+
+    def _fail_load(self, lane, msg):
+        self._raise_servo()
+        self.retry_lane = lane
+        self.gcode.respond_info(msg)
+        raise TradRackLoadError("Failed to load lane %d: %s" % (lane, msg))
+
+    def _extruder_position(self):
+        self.toolhead.wait_moves()
+        print_time = self.toolhead.get_last_move_time()
+        return self.toolhead.get_extruder().find_past_position(print_time)
+
+    def _load_to_toolhead_sensor(self, lane, gcmd):
+        # move filament until the toolhead sensor triggers. If the encoder
+        # shows that the filament stopped (tip caught on an edge), back off
+        # and try again (toolhead_load_retries).
+        attempt = 0
+        while True:
+            pos = self.tr_toolhead.get_position()
+            pos[1] += self.fil_homing_lengths["bowden load"]
+            mark = self._encoder_mark()
+            hmove = HomingMove(
+                self.printer,
+                self.toolhead_fil_endstops,
+                self.tr_toolhead,
+                gcmd,
+            )
+            try:
+                return hmove.homing_move(
+                    pos, self.toolhead_sense_speed, probe_pos=True
+                )
+            except self.printer.command_error:
+                logging.warning(
+                    "trad_rack: Toolhead sensor homing move failed",
+                    exc_info=True,
+                )
+            shortfall = self._encoder_shortfall(
+                mark, self.fil_homing_lengths["bowden load"]
+            )
+            if shortfall is not None and attempt < self.toolhead_load_retries:
+                attempt += 1
+                self.gcode.respond_info(
+                    "Lane {lane}: the filament stopped before the toolhead"
+                    " sensor. Backing off {dist:.0f} mm and retrying ({n} of"
+                    " {m}).".format(
+                        lane=lane,
+                        dist=self.fil_homing_retract_dist,
+                        n=attempt,
+                        m=self.toolhead_load_retries,
+                    )
+                )
+                self.tr_toolhead.wait_moves()
+                pos = self.tr_toolhead.get_position()
+                pos[1] -= self.fil_homing_retract_dist
+                self.tr_toolhead.move(pos, self.toolhead_sense_speed)
+                continue
+            break
+        self._raise_servo()
+        self.extruder_sync_manager.unsync()
+        if self.bowden_encoder is None:
+            cause = ""
+        elif shortfall is not None:
+            cause = (
+                " The bowden encoder saw the filament stop: it is jammed or"
+                " caught before the toolhead, or the drive gear is slipping."
+            )
+        else:
+            cause = (
+                " The bowden encoder saw the filament move the whole way, so"
+                " the toolhead sensor may be faulty or the filament left the"
+                " path."
+            )
+        self.gcode.respond_info(
+            "Failed to load toolhead from lane {lane} (no trigger on"
+            " toolhead sensor).{cause} Please either pull the filament in lane"
+            " {lane} out of the toolhead and selector or use"
+            " TR_UNLOAD_TOOLHEAD. Then use TR_RESUME to reload lane"
+            " {lane} and retry.".format(lane=str(lane), cause=cause)
+        )
+        self.retry_lane = lane
+        raise TradRackLoadError(
+            "Failed to load toolhead from lane %d. No trigger on toolhead"
+            " sensor after full movement" % lane
+        )
+
+    def _check_toolhead_clear(self, lane):
+        # nothing of the new lane can be at the toolhead yet, and the unload
+        # (or the last load's bookkeeping) said it was empty. Filament there
+        # now is a stub stuck in the toolhead: loading on top of it would
+        # purge into nothing (2026-11-23).
+        if not self.check_toolhead_clear_before_load:
+            return
+        if self.tail_lane is not None or not self._query_toolhead_sensor():
+            return
+        self._raise_servo()
+        self.gcode.respond_info(
+            "Toolhead sensor reads filament before loading lane {lane},"
+            " although the toolhead was unloaded. A piece of filament is"
+            " probably stuck in the toolhead. Remove it (heat and pull it),"
+            " then use TR_RESUME to load lane {lane}.".format(lane=lane)
+        )
+        raise TradRackLoadError(
+            "Failed to load lane %d: toolhead sensor triggered before the load"
+            " (stuck filament in the toolhead)" % lane
+        )
+
+    def _check_belay_relaxed(self, lane):
+        # with the bowden empty nothing can compress Belay
+        if self.belay is None or not self.belay.last_state:
+            return
+        self._raise_servo()
+        self.gcode.respond_info(
+            "Belay reads compressed before loading lane {lane}, with no"
+            " filament in the bowden: its slider or sensor is stuck. Check"
+            " Belay, then use TR_RESUME to load lane {lane}.".format(lane=lane)
+        )
+        raise TradRackLoadError(
+            "Failed to load lane %d: Belay stuck compressed" % lane
+        )
+
+    def _start_belay_watch(self):
+        # a fault from an earlier sync is stale
+        self.belay_fault = None
+        self.belay_watch.start()
+
+    def _handle_belay_stuck(self, distance, state):
+        state_name = "compressed" if state else "expanded"
+        lane = self.active_lane
+        self.belay_fault = (
+            "Lane {lane}: Belay stayed {state} for {dist:.0f} mm of"
+            " extrusion while synced to the extruder. The filament is"
+            " probably slipping at the Trad Rack drive gear, or Belay is"
+            " stuck.".format(
+                lane=self._lane_name(lane), state=state_name, dist=distance
+            )
+        )
+        if self.next_lane is None and self._is_printing():
+            # not in a toolchange (those check belay_fault themselves)
+            self.reactor.register_callback(
+                lambda e: self.gcode.run_script("_TR_HANDLE_BELAY_STUCK")
+            )
+
+    def _handle_belay_stuck_cmd(self, gcmd):
+        if self.belay_fault is None or self._is_paused():
+            return
+        self.gcode.respond_info(self.belay_fault + " Pausing.")
+        self.belay_fault = None
+        self._send_pause(gcmd)
+
+    def _check_belay_fault(self, lane):
+        if self.belay_fault is None:
+            return
+        msg = self.belay_fault
+        self.belay_fault = None
+        self.retry_lane = lane
+        self.gcode.respond_info(
+            msg + " Check it, then use TR_RESUME to reload lane %d." % lane
+        )
+        raise TradRackLoadError(
+            "Failed to load lane %d: Belay stuck after the load" % lane
+        )
 
     def _send_pause(self, gcmd):
         pause_resume = self.printer.lookup_object("pause_resume")
@@ -2619,6 +3047,11 @@ class TradRack:
             "curr_lane": self.curr_lane,
             "active_lane": self.active_lane,
             "tail_lane": self.tail_lane,
+            "bowden_encoder_distance": (
+                None
+                if self.bowden_encoder is None
+                else self.bowden_encoder.distance_since(0)
+            ),
             "next_lane": self.next_lane,
             "next_tool": self.next_tool,
             "tool_map": self.tool_map,
@@ -3134,6 +3567,81 @@ class MovingAverageFilter:
 
     def get_entry_count(self):
         return len(self.queue)
+
+
+class TradRackBowdenEncoder:
+    """Counts the level changes of a filament motion encoder on the bowden
+    (e.g. a BTT SFS V2, which changes level every 2.88 mm of filament). The
+    pin may be shared with a [filament_motion_sensor] through
+    [duplicate_pin_override]."""
+
+    def __init__(self, config, pin):
+        printer = config.get_printer()
+        self.mm_per_edge = config.getfloat(
+            "bowden_encoder_mm_per_edge", 2.88, above=0.0
+        )
+        self.edges = 0
+        buttons = printer.load_object(config, "buttons")
+        buttons.register_buttons([pin], self._edge)
+
+    def _edge(self, eventtime, state):
+        self.edges += 1
+
+    def distance_since(self, mark):
+        return (self.edges - mark) * self.mm_per_edge
+
+
+class TradRackBelayWatch:
+    """While the filament driver is synced to the extruder, Belay's sensor
+    has to change state every so often (it switches the drive between its
+    high and low multiplier). Calls callback(distance, state) once when it
+    has kept the same state for more than max_distance mm of extrusion."""
+
+    CHECK_INTERVAL = 0.25
+
+    def __init__(self, printer, belay, max_distance, callback):
+        self.printer = printer
+        self.reactor = printer.get_reactor()
+        self.belay = belay
+        self.max_distance = max_distance
+        self.callback = callback
+        self.timer = self.reactor.register_timer(self._check)
+        self.state = None
+        self.change_pos = 0.0
+        self.reported = False
+
+    def _extruder_pos(self, eventtime):
+        toolhead = self.printer.lookup_object("toolhead")
+        mcu = self.printer.lookup_object("mcu")
+        print_time = mcu.estimated_print_time(eventtime)
+        return toolhead.get_extruder().find_past_position(print_time)
+
+    def start(self):
+        self.state = self.belay.last_state
+        self.change_pos = self._extruder_pos(self.reactor.monotonic())
+        self.reported = False
+        self.reactor.update_timer(self.timer, self.reactor.NOW)
+
+    def stop(self):
+        self.reactor.update_timer(self.timer, self.reactor.NEVER)
+
+    def update(self, eventtime):
+        pos = self._extruder_pos(eventtime)
+        state = self.belay.last_state
+        if state != self.state:
+            self.state = state
+            self.change_pos = pos
+            self.reported = False
+        elif pos < self.change_pos:
+            # retracts don't count
+            self.change_pos = pos
+        elif not self.reported and pos - self.change_pos > self.max_distance:
+            self.reported = True
+            self.callback(pos - self.change_pos, state)
+
+    def _check(self, eventtime):
+        self.update(eventtime)
+        return eventtime + self.CHECK_INTERVAL
 
 
 class TradRackLoadError(CommandError):

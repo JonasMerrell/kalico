@@ -1,0 +1,15 @@
+# Test case for trad_rack lane change sensor checks: the config loads and the
+# commands that move no filament through the bowden run. (The simulator
+# produces no encoder edges, so a load here stops at the bowden encoder
+# check; the checks themselves are unit tested in
+# test/test_trad_rack_sensor_checks.py.)
+DICTIONARY atmega2560.dict
+CONFIG trad_rack_sensor_checks.cfg
+
+TR_HOME
+TR_GO_TO_LANE LANE=2
+TR_UNLOAD_TOOLHEAD
+QUERY_BELAY BELAY=my_belay
+QUERY_FILAMENT_SENSOR SENSOR=bowden_switch
+TR_SERVO_DOWN
+TR_SERVO_UP

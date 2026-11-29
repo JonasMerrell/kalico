@@ -6969,6 +6969,69 @@ toolhead_unload_length:
 #   pre_unload_gcode must not move the extruder when the hotend is
 #   cold. Requires toolhead_fil_sensor_pin and
 #   unload_with_toolhead_sensor. The default is True.
+#bowden_encoder_pin:
+#   Pin of a filament motion encoder on the bowden tube between the
+#   selector and the toolhead (for example a BTT SFS V2, which changes
+#   level every 2.88 mm). When set, Trad Rack counts its level changes
+#   and checks after each step of a lane change that the filament
+#   really moved there: the bowden unload, the bowden load, the move
+#   to the toolhead sensor, the extruder and hotend load, a purge in
+#   post_load_gcode (compared with the extruder distance) and the
+#   purge of a run-out tail (see print_runout_tail). A step that moved
+#   too little stops the toolchange with an error naming the lane, so
+#   a jam, a slipping drive gear or extruder, or a stuck stub stops the
+#   toolchange before anything is purged into nothing. The pin may be
+#   shared with a [filament_motion_sensor] through
+#   [duplicate_pin_override]. The default is to not check.
+#bowden_encoder_mm_per_edge: 2.88
+#   Filament distance (in mm) per level change of the encoder.
+#   The default is 2.88.
+#bowden_encoder_min_ratio: 0.5
+#   Least share of the commanded distance the encoder has to see for a
+#   step to pass. The default is 0.5.
+#bowden_encoder_blind_length: 0
+#   Length (in mm) of the filament path from the selector filament
+#   sensor to the encoder. Bowden moves that start or end with the
+#   filament end at the selector are this much shorter at the encoder.
+#   The default is 0.
+#bowden_encoder_min_check_length: 10
+#   Steps where the encoder would have to see less than this (in mm)
+#   are not checked. The default is 10.
+#bowden_encoder_settle_time: 0.1
+#   Time (in seconds) to wait after a move for the last encoder level
+#   changes to arrive. The default is 0.1.
+#bowden_switch_sensor:
+#   Name of a [filament_switch_sensor] on the bowden tube (for example
+#   the switch of a BTT SFS V2). When set, it must see filament after
+#   the bowden load and none after an unload. With bowden_encoder_pin
+#   it also tells whether a run-out tail is still at the encoder while
+#   it is purged. The default is to not check.
+#belay:
+#   Name of a [belay] section (extruder_type: trad_rack). When set,
+#   Belay must not read compressed before a load, when the bowden is
+#   empty.
+#belay_max_stuck_distance: 0
+#   With belay set: while the filament driver is synced to the
+#   extruder, Belay has to change state at least once per this much net
+#   extrusion (in mm). If it doesn't, the drive gear is probably
+#   slipping or Belay is stuck: during a purge in post_load_gcode the
+#   toolchange fails, while printing the print pauses. 0 turns the
+#   check off. The default is 0.
+#check_toolhead_clear_before_load: False
+#   Stop a toolchange with an error if the toolhead filament sensor
+#   reads filament right before the new lane is loaded, after the
+#   toolhead was unloaded: a piece of filament is stuck in the
+#   toolhead. Requires toolhead_fil_sensor_pin. The default is False.
+#toolhead_load_retries: 0
+#   If the toolhead sensor doesn't trigger during a load and the
+#   bowden encoder shows that the filament stopped (its tip caught on
+#   an edge), back off by fil_homing_retract_dist and try again, up to
+#   this many times. Requires bowden_encoder_pin. The default is 0.
+#tail_purge_check_length: 50
+#   With bowden_encoder_pin and bowden_switch_sensor: the purge of a
+#   run-out tail is done in steps of this length (in mm), and stops
+#   early if the tail doesn't move while it is still at the encoder.
+#   The default is 50.
 #user_wait_time: 15
 #   Time (in seconds) to wait for the user to take an action
 #   before continuing automatically. If set to -1, Trad Rack will wait

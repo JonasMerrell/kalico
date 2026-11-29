@@ -88,6 +88,9 @@ def rack(monkeypatch):
     rack.active_lane = 2
     rack.lanes_buffered = [False] * 5
     rack.last_heater_target = 240.0
+    rack.bowden_encoder = None
+    rack.bowden_switch = None
+    rack.encoder_blind_length = 0.0
     rack._query_selector_sensor = lambda: True
     rack._query_toolhead_sensor = lambda: True
     rack._can_lower_servo = lambda: True
