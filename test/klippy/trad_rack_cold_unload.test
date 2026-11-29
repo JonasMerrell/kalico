@@ -1,0 +1,25 @@
+# Test case for trad_rack with unload_requires_heat: False (filament cutter)
+DICTIONARY atmega2560.dict
+CONFIG trad_rack_cold_unload.cfg
+
+TR_HOME
+TR_LOAD_LANE LANE=0
+TR_LOAD_LANE LANE=2
+
+# Unload without ever setting a temperature
+TR_UNLOAD_TOOLHEAD
+
+# Loads still heat
+M109 S210
+TR_LOAD_TOOLHEAD LANE=0
+TR_LOAD_TOOLHEAD LANE=2
+T1
+
+# Unload with the hotend off, and with explicit temperatures
+M104 S0
+TR_UNLOAD_TOOLHEAD
+TR_LOAD_TOOLHEAD LANE=0 MIN_TEMP=200
+TR_UNLOAD_TOOLHEAD MIN_TEMP=200
+TR_LOAD_TOOLHEAD LANE=2 EXACT_TEMP=205
+M104 S0
+TR_UNLOAD_TOOLHEAD EXACT_TEMP=205

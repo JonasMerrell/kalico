@@ -1,0 +1,4 @@
+# unload_requires_heat: False needs a toolhead sensor to detect an incomplete cut
+DICTIONARY atmega2560.dict
+CONFIG trad_rack_cold_unload_no_sensor.cfg
+SHOULD_FAIL
