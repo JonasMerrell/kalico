@@ -2000,9 +2000,22 @@ class TradRack:
             length_key = "user load lane"
         else:
             length_key = "load selector"
+        start = pos[1]
         pos[1] += self.fil_homing_lengths[length_key]
         try:
-            hmove.homing_move(pos, self.selector_sense_speed)
+            trigpos = hmove.homing_move(
+                pos, self.selector_sense_speed, probe_pos=True
+            )
+            # how far the filament had to go to reach the selector sensor
+            # (after an unload it should be about selector_unload_length)
+            logging.info(
+                "trad_rack: lane %d reached the selector sensor after %.1f mm"
+                " (%s, max %.1f)",
+                lane,
+                trigpos[1] - start,
+                length_key,
+                self.fil_homing_lengths[length_key],
+            )
         except self.printer.command_error:
             self._raise_servo()
             logging.warning(
