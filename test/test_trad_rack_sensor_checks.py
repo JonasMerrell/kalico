@@ -178,6 +178,7 @@ def rack(monkeypatch, world):
     rack.switch = SimpleNamespace(filament_present=False)
     rack.bowden_switch = SimpleNamespace(runout_helper=rack.switch)
     rack.belay = SimpleNamespace(last_state=False)
+    rack.belay_check_before_load = True
     rack.belay_fault = None
     rack.check_toolhead_clear_before_load = True
     rack.toolhead_load_retries = 0
@@ -291,6 +292,14 @@ def test_belay_compressed_with_empty_bowden_stops(rack, world):
     with pytest.raises(trad_rack.TradRackLoadError, match="Belay stuck"):
         load(rack)
     assert not world.motions
+
+
+def test_belay_check_before_load_off_skips_the_check(rack, world):
+    rack.belay.last_state = True
+    rack.belay_check_before_load = False
+    world.homings = list(LOAD_HOMINGS)
+    load(rack)
+    assert rack.active_lane == 2
 
 
 def test_no_encoder_motion_during_bowden_load(rack, world):

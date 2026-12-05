@@ -281,6 +281,9 @@ class TradRack:
         self.belay_max_stuck_distance = config.getfloat(
             "belay_max_stuck_distance", 0.0, minval=0.0
         )
+        self.belay_check_before_load = config.getboolean(
+            "belay_check_before_load", True
+        )
         self.check_toolhead_clear_before_load = config.getboolean(
             "check_toolhead_clear_before_load", False
         )
@@ -2529,7 +2532,11 @@ class TradRack:
 
     def _check_belay_relaxed(self, lane):
         # with the bowden empty nothing can compress Belay
-        if self.belay is None or not self.belay.last_state:
+        if (
+            self.belay is None
+            or not self.belay_check_before_load
+            or not self.belay.last_state
+        ):
             return
         self._raise_servo()
         self.gcode.respond_info(

@@ -7009,7 +7009,11 @@ toolhead_unload_length:
 #belay:
 #   Name of a [belay] section (extruder_type: trad_rack). When set,
 #   Belay must not read compressed before a load, when the bowden is
-#   empty.
+#   empty (see belay_check_before_load).
+#belay_check_before_load: True
+#   With belay set: False skips the check that Belay reads relaxed
+#   before a load and keeps only belay_max_stuck_distance. The default
+#   is True.
 #belay_max_stuck_distance: 0
 #   With belay set: while the filament driver is synced to the
 #   extruder, Belay has to change state at least once per this much net
