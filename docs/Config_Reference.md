@@ -6969,6 +6969,13 @@ toolhead_unload_length:
 #   pre_unload_gcode must not move the extruder when the hotend is
 #   cold. Requires toolhead_fil_sensor_pin and
 #   unload_with_toolhead_sensor. The default is True.
+#cold_unload_moves_extruder: False
+#   With unload_requires_heat: False, for a cutter below the extruder
+#   gears: the cut-off filament still runs through the gears, so during
+#   an unheated unload the extruder turns with the filament driver, and
+#   cold extrusion is allowed (as M302 P1) for that unload only. The
+#   stub below the cut stays in the nozzle. The default is False (the
+#   extruder stays still, for a cutter above the gears).
 #bowden_encoder_pin:
 #   Pin of a filament motion encoder on the bowden tube between the
 #   selector and the toolhead (for example a BTT SFS V2, which changes

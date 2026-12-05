@@ -247,6 +247,10 @@ class TradRack:
         self.unload_requires_heat = config.getboolean(
             "unload_requires_heat", True
         )
+        self.cold_unload_moves_extruder = config.getboolean(
+            "cold_unload_moves_extruder", False
+        )
+        self._cold_extrude_restore = None
         if not self.unload_requires_heat and not (
             self.toolhead_fil_endstops and self.unload_with_toolhead_sensor
         ):
@@ -2109,7 +2113,14 @@ class TradRack:
         # raise servo
         self._raise_servo()
 
-    def _unload_toolhead(
+    def _unload_toolhead(self, *args, **kwargs):
+        # cold extrusion allowed for a cold unload must never outlive it
+        try:
+            return self._unload_toolhead_inner(*args, **kwargs)
+        finally:
+            self._restore_cold_extrude()
+
+    def _unload_toolhead_inner(
         self,
         min_temp=0.0,
         exact_temp=0.0,
@@ -2169,12 +2180,19 @@ class TradRack:
         # plastic, so it only heats when a temperature is passed explicitly.
         # A cold hotend then keeps the extruder still: the cut stub frozen in
         # the nozzle stays in its gears and only the cut-off piece above it is
-        # pulled out.
+        # pulled out. With the cutter below the extruder gears
+        # (cold_unload_moves_extruder: True) the cut-off piece is still in the
+        # gears, so the extruder turns with the filament driver, with cold
+        # extrusion allowed for the unload only.
         cold = False
         if self._unload_needs_heat(min_temp, exact_temp):
             self._wait_for_heater_temp(gcmd, min_temp, exact_temp)
         else:
             cold = not self._extruder_can_extrude()
+        move_extruder = not cold
+        if cold and self.cold_unload_moves_extruder:
+            self._allow_cold_extrude()
+            move_extruder = True
 
         # sync filament driver to extruder for pre-unload custom gcode
         if sync:
@@ -2198,7 +2216,7 @@ class TradRack:
 
         # sync extruder to filament driver (not when cold, see above)
         self.tr_toolhead.wait_moves()
-        if not cold:
+        if move_extruder:
             self.extruder_sync_manager.sync_extruder_to_fil_driver()
 
         # move filament until toolhead sensor is untriggered
@@ -2219,6 +2237,9 @@ class TradRack:
                         "Failed to unload toolhead. Toolhead sensor still"
                         " triggered after full movement"
                     )
+                self.tr_toolhead.wait_moves()
+                self.extruder_sync_manager.unsync()
+                self._restore_cold_extrude()
                 self._retry_unload_hot(gcmd, min_temp, exact_temp)
 
         # get filament out of the extruder
@@ -2230,6 +2251,7 @@ class TradRack:
         # unsync extruder from filament driver
         self.tr_toolhead.wait_moves()
         self.extruder_sync_manager.unsync()
+        self._restore_cold_extrude()
 
         # move filament through the bowden tube
         self.tr_toolhead.get_last_move_time()
@@ -2309,6 +2331,20 @@ class TradRack:
 
     def _extruder_can_extrude(self):
         return self.toolhead.get_extruder().get_heater().can_extrude
+
+    def _allow_cold_extrude(self):
+        heater = self.toolhead.get_extruder().get_heater()
+        if self._cold_extrude_restore is None:
+            prev = heater.cold_extrude
+            self._cold_extrude_restore = lambda: heater.set_cold_extrude(
+                prev, None
+            )
+        heater.set_cold_extrude(True, None)
+
+    def _restore_cold_extrude(self):
+        restore, self._cold_extrude_restore = self._cold_extrude_restore, None
+        if restore is not None:
+            restore()
 
     def _unload_past_toolhead_sensor(self, gcmd):
         pos = self.tr_toolhead.get_position()
