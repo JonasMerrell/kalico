@@ -360,6 +360,17 @@ def test_stuck_tip_retried_once(rack, world):
     assert backoff
 
 
+def test_retried_load_does_not_calibrate(rack, world):
+    rack.toolhead_load_retries = 1
+    world.homings = [None, None, 15.0]
+    world.fractions = [1.0, 1.0, 0.0]
+    before = rack.bowden_load_length
+    load(rack)
+    assert rack.active_lane == 2
+    assert rack.toolhead_load_attempts == 1
+    assert rack.bowden_load_length == before
+
+
 def test_stuck_tip_retry_gives_up(rack, world):
     rack.toolhead_load_retries = 1
     world.homings = [None, None, None]
