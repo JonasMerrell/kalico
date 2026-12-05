@@ -79,7 +79,12 @@ def rack(monkeypatch, world):
         respond_info=lambda msg: events.append(("info", msg)),
         run_script=lambda script: events.append(("script", script)),
     )
-    heater = SimpleNamespace(can_extrude=True)
+    heater = SimpleNamespace(cold_extrude=False, can_extrude=True)
+    def set_cold_extrude(cold_extrude, min_extrude_temp):
+        heater.cold_extrude = bool(cold_extrude)
+        events.append(("cold extrude", heater.cold_extrude))
+
+    heater.set_cold_extrude = set_cold_extrude
     rack.heater = heater
     rack.toolhead = SimpleNamespace(
         wait_moves=lambda: None,
@@ -132,6 +137,8 @@ def rack(monkeypatch, world):
     rack.load_with_toolhead_sensor = True
     rack.unload_with_toolhead_sensor = True
     rack.unload_requires_heat = True
+    rack.cold_unload_moves_extruder = False
+    rack._cold_extrude_restore = None
     rack.fil_homing_lengths = {"unload toolhead": 50.0, "bowden load": 300.0}
     rack.fil_homing_retract_dist = 20.0
     rack.toolhead_sense_speed = 20.0

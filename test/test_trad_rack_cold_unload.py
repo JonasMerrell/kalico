@@ -34,7 +34,12 @@ def rack(monkeypatch):
     rack.gcode = SimpleNamespace(
         respond_info=lambda msg: events.append(("info", msg))
     )
-    heater = SimpleNamespace(can_extrude=False)
+    heater = SimpleNamespace(cold_extrude=False, can_extrude=False)
+    def set_cold_extrude(cold_extrude, min_extrude_temp):
+        heater.cold_extrude = bool(cold_extrude)
+        events.append(("cold extrude", heater.cold_extrude))
+
+    heater.set_cold_extrude = set_cold_extrude
     rack.heater = heater
     rack.toolhead = SimpleNamespace(
         wait_moves=lambda: None,
@@ -74,6 +79,8 @@ def rack(monkeypatch):
     rack.fil_driver_endstops = SELECTOR_SENSOR
     rack.unload_with_toolhead_sensor = True
     rack.unload_requires_heat = True
+    rack.cold_unload_moves_extruder = False
+    rack._cold_extrude_restore = None
     rack.fil_homing_lengths = {"unload toolhead": 50.0}
     rack.toolhead_sense_speed = 20.0
     rack.toolhead_unload_length = 0.0
@@ -185,6 +192,51 @@ def test_already_hot_hotend_unloads_as_usual(rack):
     unload(rack)
     assert not heats(rack.events)
     assert ("toolhead sensor move", True) in rack.events
+
+
+def test_cutter_below_gears_moves_extruder_cold_and_restores(rack):
+    rack.unload_requires_heat = False
+    rack.cold_unload_moves_extruder = True
+    rack.toolhead_moves = [True]
+    unload(rack)
+    assert not heats(rack.events)
+    # cold extrusion on before the extruder is synced, off again afterwards
+    on = rack.events.index(("cold extrude", True))
+    sync = rack.events.index(("sync extruder",))
+    assert on < sync
+    assert ("toolhead sensor move", True) in rack.events
+    assert rack.events[-1] == ("cold extrude", False) or (
+        "cold extrude", False
+    ) in rack.events[sync:]
+    assert rack.heater.cold_extrude is False
+    assert rack._cold_extrude_restore is None
+
+
+def test_cutter_below_gears_failed_cut_restores_before_hot_retry(rack):
+    rack.unload_requires_heat = False
+    rack.cold_unload_moves_extruder = True
+    rack.toolhead_moves = [False, True]
+    unload(rack)
+    off = rack.events.index(("cold extrude", False))
+    heat = [i for i, e in enumerate(rack.events) if e in heats(rack.events)][0]
+    assert off < heat
+    assert rack.heater.cold_extrude is False
+
+
+def test_cold_extrude_restored_when_unload_fails(rack):
+    rack.unload_requires_heat = False
+    rack.cold_unload_moves_extruder = True
+    rack.toolhead_moves = [False]
+    rack.last_heater_target = 0.0
+
+    def no_temp(*args, **kwargs):
+        raise CommandError("no temperature")
+
+    rack._wait_for_heater_temp = no_temp
+    with pytest.raises(CommandError):
+        unload(rack)
+    assert rack.heater.cold_extrude is False
+    assert rack._cold_extrude_restore is None
 
 
 def test_incomplete_cut_falls_back_to_heating(rack):
