@@ -298,6 +298,7 @@ class TradRack:
                 "check_toolhead_clear_before_load requires"
                 " toolhead_fil_sensor_pin"
             )
+        self.toolhead_load_attempts = 0
         self.toolhead_load_retries = config.getint(
             "toolhead_load_retries", 0, minval=0, maxval=3
         )
@@ -1799,36 +1800,46 @@ class TradRack:
             move_start = self.tr_toolhead.get_position()[1]
             trigpos = self._load_to_toolhead_sensor(lane, gcmd)
 
-            # update bowden_load_length
-            length = (
-                trigpos[1]
-                - move_start
-                + base_length
-                - self.target_toolhead_homing_dist
-            )
-            old_set_length = self.bowden_load_length
-            self.bowden_load_length = self.bowden_load_length_filter.update(
-                length
-            )
-            samples = self.bowden_load_length_filter.get_entry_count()
-            if self.log_bowden_lengths:
-                self._write_bowden_length_data(
-                    self.bowden_load_lengths_filename,
-                    length,
-                    old_set_length,
-                    self.bowden_load_length,
-                    samples,
+            # a load that needed retries measured the back-off and re-push
+            # too: logging it is fine, calibrating from it is not
+            if self.toolhead_load_attempts:
+                logging.info(
+                    "trad_rack: lane %d loaded after %d toolhead retries;"
+                    " bowden_load_length not updated",
+                    lane,
+                    self.toolhead_load_attempts,
                 )
-            self._save_bowden_length(
-                "load", self.bowden_load_length, samples, gcmd
-            )
-            if not (self.bowden_load_calibrated or reached_sensor_early):
-                self.bowden_load_calibrated = True
-                self.gcode.respond_info(
-                    "Calibrated bowden_load_length: {}".format(
-                        self.bowden_load_length
+            else:
+                # update bowden_load_length
+                length = (
+                    trigpos[1]
+                    - move_start
+                    + base_length
+                    - self.target_toolhead_homing_dist
+                )
+                old_set_length = self.bowden_load_length
+                self.bowden_load_length = self.bowden_load_length_filter.update(
+                    length
+                )
+                samples = self.bowden_load_length_filter.get_entry_count()
+                if self.log_bowden_lengths:
+                    self._write_bowden_length_data(
+                        self.bowden_load_lengths_filename,
+                        length,
+                        old_set_length,
+                        self.bowden_load_length,
+                        samples,
                     )
+                self._save_bowden_length(
+                    "load", self.bowden_load_length, samples, gcmd
                 )
+                if not (self.bowden_load_calibrated or reached_sensor_early):
+                    self.bowden_load_calibrated = True
+                    self.gcode.respond_info(
+                        "Calibrated bowden_load_length: {}".format(
+                            self.bowden_load_length
+                        )
+                    )
 
         # finish loading filament into extruder
         self._reset_fil_driver()
@@ -2490,6 +2501,7 @@ class TradRack:
         # shows that the filament stopped (tip caught on an edge), back off
         # and try again (toolhead_load_retries).
         attempt = 0
+        self.toolhead_load_attempts = 0
         while True:
             pos = self.tr_toolhead.get_position()
             pos[1] += self.fil_homing_lengths["bowden load"]
@@ -2514,6 +2526,7 @@ class TradRack:
             )
             if shortfall is not None and attempt < self.toolhead_load_retries:
                 attempt += 1
+                self.toolhead_load_attempts = attempt
                 self.gcode.respond_info(
                     "Lane {lane}: the filament stopped before the toolhead"
                     " sensor. Backing off {dist:.0f} mm and retrying ({n} of"
