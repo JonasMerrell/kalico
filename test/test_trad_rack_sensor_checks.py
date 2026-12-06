@@ -189,6 +189,7 @@ def rack(monkeypatch, world):
     rack.belay_fault = None
     rack.check_toolhead_clear_before_load = True
     rack.toolhead_load_retries = 0
+    rack.bowden_unload_retries = 0
     rack.toolhead_present = False
     rack.selector_present = True
     rack._query_toolhead_sensor = lambda: rack.toolhead_present
@@ -459,6 +460,29 @@ def test_no_encoder_motion_during_bowden_unload(rack, world):
     with pytest.raises(CommandError, match="Lane 1.*bowden unload"):
         unload(rack)
     assert ("unload selector",) not in rack.events
+    assert ("event", "trad_rack:unload_complete") not in rack.events
+
+
+def test_stuck_bowden_unload_retried(rack, world):
+    rack.bowden_unload_retries = 2
+    world.homings = [15.0, None, None]
+    # first pull: nothing moves at the encoder; push back and second pull move
+    world.fractions = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    unload(rack)
+    assert "pulling again (1 of 2)" in infos(rack)
+    assert ("event", "trad_rack:unload_complete") in rack.events
+    assert rack.bowden_unload_attempts == 1
+    pushes = [m for m in world.motions if m[0] == "move" and m[1] == 20.0]
+    assert pushes
+
+
+def test_stuck_bowden_unload_retries_give_up(rack, world):
+    rack.bowden_unload_retries = 1
+    world.homings = [15.0, None, None]
+    world.fractions = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    with pytest.raises(CommandError, match="bowden unload"):
+        unload(rack)
+    assert infos(rack).count("pulling again") == 1
     assert ("event", "trad_rack:unload_complete") not in rack.events
 
 

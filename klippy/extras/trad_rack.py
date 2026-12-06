@@ -299,6 +299,15 @@ class TradRack:
                 " toolhead_fil_sensor_pin"
             )
         self.toolhead_load_attempts = 0
+        self.bowden_unload_attempts = 0
+        self.bowden_unload_retries = config.getint(
+            "bowden_unload_retries", 0, minval=0, maxval=3
+        )
+        if self.bowden_unload_retries and self.bowden_encoder is None:
+            raise config.error(
+                "bowden_unload_retries requires bowden_encoder_pin (a retry is"
+                " only made when the encoder shows the filament stopped)"
+            )
         self.toolhead_load_retries = config.getint(
             "toolhead_load_retries", 0, minval=0, maxval=3
         )
@@ -2277,34 +2286,60 @@ class TradRack:
         self.extruder_sync_manager.unsync()
         self._restore_cold_extrude()
 
-        # move filament through the bowden tube
-        self.tr_toolhead.get_last_move_time()
-        pos = self.tr_toolhead.get_position()
-        move_start = pos[1]
-        pos[1] -= self.bowden_unload_length
-        mark = self._encoder_mark()
-        hmove = HomingMove(
-            self.printer, self.fil_driver_endstops, self.tr_toolhead, gcmd
-        )
-        reached_sensor_early = True
-        try:
-            # move and check for early sensor trigger
-            trigpos = hmove.homing_move(
-                pos, self.buffer_pull_speed, probe_pos=True, triggered=False
+        # move filament through the bowden tube. If the bowden encoder shows
+        # that the filament stopped (caught on an edge, or a ground-down
+        # spot under the drive gear), push it back a little and pull again
+        # (bowden_unload_retries).
+        attempt = 0
+        while True:
+            self.tr_toolhead.get_last_move_time()
+            pos = self.tr_toolhead.get_position()
+            move_start = pos[1]
+            pos[1] -= self.bowden_unload_length
+            mark = self._encoder_mark()
+            hmove = HomingMove(
+                self.printer, self.fil_driver_endstops, self.tr_toolhead, gcmd
             )
+            reached_sensor_early = True
+            try:
+                # move and check for early sensor trigger
+                trigpos = hmove.homing_move(
+                    pos, self.buffer_pull_speed, probe_pos=True, triggered=False
+                )
 
-            # if sensor triggered early, retract before next homing move
-            pos[1] = trigpos[1] + self.fil_homing_retract_dist
-        except self.printer.command_error:
-            reached_sensor_early = False
-        self.tr_toolhead.move(pos, self.buffer_pull_speed)
+                # if sensor triggered early, retract before next homing move
+                pos[1] = trigpos[1] + self.fil_homing_retract_dist
+            except self.printer.command_error:
+                reached_sensor_early = False
+            self.tr_toolhead.move(pos, self.buffer_pull_speed)
 
-        # the bowden encoder must have seen the pull (up to where the end of
-        # the filament passed it)
-        shortfall = self._encoder_shortfall(
-            mark, move_start - pos[1], blind=self.encoder_blind_length
-        )
-        if shortfall is not None:
+            # the bowden encoder must have seen the pull (up to where the end
+            # of the filament passed it)
+            shortfall = self._encoder_shortfall(
+                mark, move_start - pos[1], blind=self.encoder_blind_length
+            )
+            if shortfall is None:
+                break
+            if attempt < self.bowden_unload_retries:
+                attempt += 1
+                self.gcode.respond_info(
+                    "Lane {lane}: the filament stopped during the bowden"
+                    " unload (encoder saw {seen:.0f} of {exp:.0f} mm). Pushing"
+                    " it back {dist:.0f} mm and pulling again ({n} of"
+                    " {m}).".format(
+                        lane=self._lane_name(self.curr_lane),
+                        seen=shortfall[0],
+                        exp=shortfall[1],
+                        dist=self.fil_homing_retract_dist,
+                        n=attempt,
+                        m=self.bowden_unload_retries,
+                    )
+                )
+                self.tr_toolhead.wait_moves()
+                pos = self.tr_toolhead.get_position()
+                pos[1] += self.fil_homing_retract_dist
+                self.tr_toolhead.move(pos, self.toolhead_sense_speed)
+                continue
             self._raise_servo()
             raise self.printer.command_error(
                 self._encoder_error(
@@ -2315,13 +2350,18 @@ class TradRack:
                     " drive gear is slipping.",
                 )
             )
+        self.bowden_unload_attempts = attempt
 
         # unload selector
         mark_calibrated = not (
-            self.bowden_unload_calibrated or reached_sensor_early
+            self.bowden_unload_calibrated or reached_sensor_early or attempt
         )
+        # a retried pull only measured its last part: don't calibrate from it
         self._unload_selector(
-            move_start - pos[1], mark_calibrated, eject, gcmd=gcmd
+            None if attempt else move_start - pos[1],
+            mark_calibrated,
+            eject,
+            gcmd=gcmd,
         )
 
         # the filament is back in its module, so the bowden must be empty

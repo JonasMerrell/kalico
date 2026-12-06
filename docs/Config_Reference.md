@@ -7033,6 +7033,13 @@ toolhead_unload_length:
 #   reads filament right before the new lane is loaded, after the
 #   toolhead was unloaded: a piece of filament is stuck in the
 #   toolhead. Requires toolhead_fil_sensor_pin. The default is False.
+#bowden_unload_retries: 0
+#   With bowden_encoder_pin: when the encoder shows that the filament
+#   stopped during the bowden unload (caught on an edge, or a ground-down
+#   spot under the drive gear), push it back fil_homing_retract_dist
+#   and pull again, up to this many times, before stopping with an
+#   error. A retried unload is not used to calibrate
+#   bowden_unload_length. 0 (the default) turns retries off; at most 3.
 #toolhead_load_retries: 0
 #   If the toolhead sensor doesn't trigger during a load and the
 #   bowden encoder shows that the filament stopped (its tip caught on
