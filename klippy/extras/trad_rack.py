@@ -3165,6 +3165,13 @@ class TradRack:
             "next_tool": self.next_tool,
             "tool_map": self.tool_map,
             "selector_homed": self._is_selector_homed(),
+            "selector_sensor": self.selector_sensor.filament_present,
+            "toolhead_sensor": (
+                None
+                if self.toolhead_tail_sensor is None
+                else self.toolhead_tail_sensor.filament_present
+            ),
+            "synced_to_extruder": self.is_fil_driver_synced(),
         }
 
 
@@ -3781,8 +3788,10 @@ class TradRackRunoutSensor:
         buttons.register_buttons([pin], self.sensor_callback)
 
         self.active = False
+        self.filament_present = False
 
     def sensor_callback(self, eventtime, state):
+        self.filament_present = bool(state)
         if self.active and not state:
             idle_timeout = self.printer.lookup_object("idle_timeout")
             if idle_timeout.get_status(eventtime)["state"] == "Printing":

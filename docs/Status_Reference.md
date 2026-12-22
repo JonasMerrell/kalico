@@ -698,6 +698,12 @@ The following informatin is available in the
   lane. The tool number for a specified lane can be accessed with
   `tool_map[<lane index>]`.
 - `selector_homed`: Whether or not the selector axis is homed.
+- `selector_sensor`: True while the selector filament sensor detects
+  filament. Updated live from the pin, without querying the endstop.
+- `toolhead_sensor`: Same for the toolhead filament sensor, or None if
+  `toolhead_fil_sensor_pin` is not configured.
+- `synced_to_extruder`: Whether the filament driver is currently synced
+  to the extruder.
 - `bowden_encoder_distance`: Filament distance (in mm, both
   directions added up) the bowden encoder has seen since startup, or
   None if `bowden_encoder_pin` is not set. A macro can compare it
