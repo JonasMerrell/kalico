@@ -35,6 +35,7 @@ def rack(monkeypatch):
         respond_info=lambda msg: events.append(("info", msg))
     )
     heater = SimpleNamespace(cold_extrude=False, can_extrude=False)
+
     def set_cold_extrude(cold_extrude, min_extrude_temp):
         heater.cold_extrude = bool(cold_extrude)
         events.append(("cold extrude", heater.cold_extrude))
@@ -205,9 +206,10 @@ def test_cutter_below_gears_moves_extruder_cold_and_restores(rack):
     sync = rack.events.index(("sync extruder",))
     assert on < sync
     assert ("toolhead sensor move", True) in rack.events
-    assert rack.events[-1] == ("cold extrude", False) or (
-        "cold extrude", False
-    ) in rack.events[sync:]
+    assert (
+        rack.events[-1] == ("cold extrude", False)
+        or ("cold extrude", False) in rack.events[sync:]
+    )
     assert rack.heater.cold_extrude is False
     assert rack._cold_extrude_restore is None
 

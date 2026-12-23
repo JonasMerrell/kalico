@@ -80,6 +80,7 @@ def rack(monkeypatch, world):
         run_script=lambda script: events.append(("script", script)),
     )
     heater = SimpleNamespace(cold_extrude=False, can_extrude=True)
+
     def set_cold_extrude(cold_extrude, min_extrude_temp):
         heater.cold_extrude = bool(cold_extrude)
         events.append(("cold extrude", heater.cold_extrude))
@@ -189,6 +190,9 @@ def rack(monkeypatch, world):
     rack.belay_fault = None
     rack.check_toolhead_clear_before_load = True
     rack.toolhead_load_retries = 0
+    rack.toolhead_load_push_dist = 0.0
+    rack.toolhead_load_push_speed = 10.0
+    rack.variables = {}
     rack.bowden_unload_retries = 0
     rack.toolhead_present = False
     rack.selector_present = True
@@ -379,6 +383,98 @@ def test_stuck_tip_retry_gives_up(rack, world):
     with pytest.raises(trad_rack.TradRackLoadError):
         load(rack)
     assert infos(rack).count("retrying") == 1
+
+
+# push to the toolhead sensor (toolhead_load_push_dist). Motions: bowden
+# homing, rest of the bowden move (0 mm), 300 mm sensor homing, 50 mm pushes
+
+
+def test_push_makes_up_for_slip(rack, world):
+    # TPU: only a fifth of the bowden load arrives, then it slips by half
+    rack.toolhead_load_push_dist = 1500.0
+    world.homings = [None, None] + [None] * 10 + [15.0]
+    world.fractions = [0.2, 1.0, 0.5] + [0.5] * 10
+    before = rack.bowden_load_length
+    load(rack)
+    assert rack.active_lane == 2
+    assert "pushing on slowly" in infos(rack)
+    assert "Backing off" not in infos(rack)
+    assert rack.bowden_load_length == before
+
+
+def test_push_not_used_when_the_sensor_triggers(rack, world):
+    rack.toolhead_load_push_dist = 1500.0
+    world.homings = list(LOAD_HOMINGS)
+    load(rack)
+    assert rack.active_lane == 2
+    assert rack.toolhead_load_attempts == 0
+    assert "pushing" not in infos(rack)
+
+
+def test_push_stops_when_stuck(rack, world):
+    rack.toolhead_load_push_dist = 1500.0
+    rack.toolhead_load_retries = 2
+    world.fractions = [0.2, 1.0, 1.0]
+    real = world.drive
+
+    # stuck at 600 mm: every back-off moves, the re-push only gets back there
+    def drive(delta, kind):
+        if delta > 0 and kind == "toolhead home" and len(world.motions) > 2:
+            world.fractions = [min(1.0, 20.0 / delta)] if retreated else [0.0]
+        if delta < 0:
+            retreated.append(1)
+        real(delta, kind)
+
+    retreated = []
+    world.drive = drive
+    with pytest.raises(trad_rack.TradRackLoadError, match="No trigger"):
+        load(rack)
+    assert infos(rack).count("Backing off") == 2
+    assert "jammed or caught" in infos(rack)
+    assert rack.extruder_sync_manager.synced is None
+    assert rack.retry_lane == 2
+
+
+def test_push_stops_past_a_dead_sensor(rack, world):
+    rack.toolhead_load_push_dist = 5000.0
+    rack.variables = {rack.VARS_ENCODER_LOAD_EDGES: 1200 / MM_PER_EDGE}
+    with pytest.raises(trad_rack.TradRackLoadError, match="No trigger"):
+        load(rack)
+    assert "doesn't detect this filament" in infos(rack)
+    assert world.pos <= 1500.0
+
+
+def test_push_stops_at_the_distance_limit(rack, world):
+    rack.bowden_encoder = None
+    rack.toolhead_load_push_dist = 200.0
+    with pytest.raises(trad_rack.TradRackLoadError, match="No trigger"):
+        load(rack)
+    assert world.pos == 1200.0 + 300.0 + 200.0
+
+
+def test_push_gives_up_if_the_bowden_switch_never_sees_it(rack, world):
+    rack.toolhead_load_push_dist = 1500.0
+    rack.active_lane = None
+    rack._unload_toolhead = lambda **kwargs: None
+    world.fractions = [0.0] * 100
+    with pytest.raises(trad_rack.TradRackLoadError, match="No trigger"):
+        rack._load_toolhead(2, gcmd=GCMD)
+    assert "never saw the filament" in infos(rack)
+
+
+def test_push_passes_on_other_homing_errors(rack, world, monkeypatch):
+    rack.toolhead_load_push_dist = 1500.0
+
+    class Broken:
+        def __init__(self, *args):
+            pass
+
+        def homing_move(self, *args, **kwargs):
+            raise CommandError("Communication timeout during homing")
+
+    monkeypatch.setattr(trad_rack, "HomingMove", Broken)
+    with pytest.raises(CommandError, match="timeout"):
+        load(rack)
 
 
 def test_no_encoder_motion_during_hotend_load_stops_before_purge(rack, world):
