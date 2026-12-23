@@ -30,6 +30,12 @@ class TradRack:
     VARS_TOOL_STATUS = "tr_state_tool_status"
     VARS_HEATER_TARGET = "tr_last_heater_target"
     VARS_ACTIVE_LANE = "tr_active_lane"
+    VARS_ENCODER_LOAD_EDGES = "tr_encoder_load_edges"
+
+    # push to the toolhead sensor (toolhead_load_push_dist), all in mm
+    PUSH_STEP = 50.0
+    PUSH_MIN_PROGRESS = 5.0  # less than this per step: the filament is stuck
+    PUSH_PAST_SENSOR = 100.0  # this far past the sensor: it doesn't work
 
     # gcode states
     GCODE_STATE_TOOLCHANGE = "TR_TOOLCHANGE_STATE"
@@ -316,6 +322,14 @@ class TradRack:
                 "toolhead_load_retries requires bowden_encoder_pin (a retry is"
                 " only made when the encoder shows the filament got stuck)"
             )
+        self.toolhead_load_push_dist = config.getfloat(
+            "toolhead_load_push_dist", 0.0, minval=0.0
+        )
+        self.toolhead_load_push_speed = config.getfloat(
+            "toolhead_load_push_speed",
+            min(10.0, self.toolhead_sense_speed),
+            above=0.0,
+        )
         self.belay_watch = None
         self.belay_fault = None
         self.tail_purge_chunk = config.getfloat(
@@ -1776,10 +1790,24 @@ class TradRack:
 
         # the filament must have reached the bowden switch and moved past
         # the encoder
+        # (with toolhead_load_push_dist a filament that slipped on the way is
+        # not an error yet: the push to the toolhead sensor makes up for it)
+        push = bool(
+            self.toolhead_load_push_dist
+            and self.load_with_toolhead_sensor
+            and self.toolhead_fil_endstops
+        )
         shortfall = self._encoder_shortfall(
             mark, base_length, blind=self.encoder_blind_length
         )
-        if shortfall is not None:
+        if shortfall is not None and push:
+            logging.info(
+                "trad_rack: lane %d slipped in the bowden load (encoder saw"
+                " %.0f mm, expected about %.0f mm), pushing on",
+                lane,
+                *shortfall,
+            )
+        elif shortfall is not None:
             self._fail_load(
                 lane,
                 self._encoder_error(
@@ -1790,7 +1818,7 @@ class TradRack:
                     " gear is slipping.",
                 ),
             )
-        if self._bowden_switch_present() is False:
+        if self._bowden_switch_present() is False and not push:
             self._fail_load(
                 lane,
                 "Lane {lane}: the bowden filament switch did not see the"
@@ -1807,13 +1835,19 @@ class TradRack:
         # move filament until toolhead sensor is triggered
         if self.load_with_toolhead_sensor and self.toolhead_fil_endstops:
             move_start = self.tr_toolhead.get_position()[1]
-            trigpos = self._load_to_toolhead_sensor(lane, gcmd)
+            if push:
+                trigpos = self._push_to_toolhead_sensor(
+                    lane, None if reached_sensor_early else mark, gcmd
+                )
+            else:
+                trigpos = self._load_to_toolhead_sensor(lane, gcmd)
 
-            # a load that needed retries measured the back-off and re-push
-            # too: logging it is fine, calibrating from it is not
+            # a load that needed retries (or a long push) measured the
+            # back-off, re-push and slip too: don't calibrate from it
             if self.toolhead_load_attempts:
                 logging.info(
-                    "trad_rack: lane %d loaded after %d toolhead retries;"
+                    "trad_rack: lane %d loaded after %d toolhead retries or"
+                    " extra pushes;"
                     " bowden_load_length not updated",
                     lane,
                     self.toolhead_load_attempts,
@@ -2583,8 +2617,6 @@ class TradRack:
                 self.tr_toolhead.move(pos, self.toolhead_sense_speed)
                 continue
             break
-        self._raise_servo()
-        self.extruder_sync_manager.unsync()
         if self.bowden_encoder is None:
             cause = ""
         elif shortfall is not None:
@@ -2598,6 +2630,11 @@ class TradRack:
                 " the toolhead sensor may be faulty or the filament left the"
                 " path."
             )
+        self._fail_toolhead_sensor(lane, cause)
+
+    def _fail_toolhead_sensor(self, lane, cause):
+        self._raise_servo()
+        self.extruder_sync_manager.unsync()
         self.gcode.respond_info(
             "Failed to load toolhead from lane {lane} (no trigger on"
             " toolhead sensor).{cause} Please either pull the filament in lane"
@@ -2610,6 +2647,145 @@ class TradRack:
             "Failed to load toolhead from lane %d. No trigger on toolhead"
             " sensor after full movement" % lane
         )
+
+    def _push_to_toolhead_sensor(self, lane, load_mark, gcmd):
+        # Push the filament (extruder synced to the filament driver) until
+        # the toolhead sensor triggers. The drive gear may slip, so the
+        # distance the drive moved says little: keep pushing in short steps
+        # for as long as the bowden encoder shows that the filament still
+        # gets further. Give up when it stays stuck (after backing off
+        # toolhead_load_retries times), when it must be past the sensor, or
+        # after toolhead_load_push_dist.
+        # load_mark: encoder mark from before the bowden load, or None if
+        # the travel since then isn't known
+        self.toolhead_load_attempts = 0
+        encoder = self.bowden_encoder
+        step = self.fil_homing_lengths["bowden load"]
+        speed = self.toolhead_sense_speed
+        # filament travel at the encoder; a back-off counts as negative
+        travel = best = 0.0
+        if encoder is not None and load_mark is not None:
+            travel = best = encoder.distance_since(load_mark)
+        path = None
+        if load_mark is not None:
+            edges = self.variables.get(self.VARS_ENCODER_LOAD_EDGES)
+            if encoder is not None and edges:
+                path = edges * encoder.mm_per_edge
+            else:
+                path = self.bowden_load_length
+        pushed = unseen = 0.0
+        stalls = 0
+        while True:
+            mark = self._encoder_mark()
+            pos = self.tr_toolhead.get_position()
+            pos[1] += step
+            hmove = HomingMove(
+                self.printer,
+                self.toolhead_fil_endstops,
+                self.tr_toolhead,
+                gcmd,
+            )
+            try:
+                trigpos = hmove.homing_move(pos, speed, probe_pos=True)
+            except self.printer.command_error as e:
+                if "No trigger" not in str(e):
+                    raise
+            else:
+                if encoder is not None and load_mark is not None:
+                    travel += self._encoder_travel(mark)
+                    logging.info(
+                        "trad_rack: lane %d reached the toolhead sensor after"
+                        " %.0f mm at the bowden encoder (%.0f mm extra push)",
+                        lane,
+                        travel,
+                        pushed,
+                    )
+                    if not stalls:
+                        gcmd.run_script(
+                            "SAVE_VARIABLE VARIABLE=%s VALUE=%d"
+                            % (
+                                self.VARS_ENCODER_LOAD_EDGES,
+                                round(travel / encoder.mm_per_edge),
+                            )
+                        )
+                return trigpos
+
+            if not self.toolhead_load_attempts:
+                self.gcode.respond_info(
+                    "Lane {lane}: filament not at the toolhead sensor yet,"
+                    " pushing on slowly until it gets there (up to {dist:.0f}"
+                    " mm).".format(lane=lane, dist=self.toolhead_load_push_dist)
+                )
+            else:
+                pushed += step
+            self.toolhead_load_attempts += 1
+
+            if encoder is not None:
+                travel += self._encoder_travel(mark)
+                if self._bowden_switch_present() is False:
+                    # the tip isn't at the encoder yet, so it can't tell
+                    # whether the filament moves
+                    unseen += step
+                    if unseen > max(step, self.encoder_blind_length):
+                        self._fail_toolhead_sensor(
+                            lane,
+                            " The bowden filament switch never saw the"
+                            " filament: it did not get past the selector, or"
+                            " the drive gear is slipping.",
+                        )
+                elif travel >= best + self.PUSH_MIN_PROGRESS:
+                    best = travel
+                    stalls = 0
+                else:
+                    stalls += 1
+                    if stalls > self.toolhead_load_retries:
+                        self._fail_toolhead_sensor(
+                            lane,
+                            " The bowden encoder saw the filament stop: it is"
+                            " jammed or caught before the toolhead, or the"
+                            " drive gear is slipping.",
+                        )
+                    self.gcode.respond_info(
+                        "Lane {lane}: the filament stopped before the toolhead"
+                        " sensor. Backing off {dist:.0f} mm and retrying ({n}"
+                        " of {m}).".format(
+                            lane=lane,
+                            dist=self.fil_homing_retract_dist,
+                            n=stalls,
+                            m=self.toolhead_load_retries,
+                        )
+                    )
+                    mark = self._encoder_mark()
+                    pos = self.tr_toolhead.get_position()
+                    pos[1] -= self.fil_homing_retract_dist
+                    self.tr_toolhead.move(pos, self.toolhead_sense_speed)
+                    travel -= self._encoder_travel(mark)
+                if path is not None and best > path + self.PUSH_PAST_SENSOR:
+                    self._fail_toolhead_sensor(
+                        lane,
+                        " The bowden encoder saw {seen:.0f} mm of filament go"
+                        " by, more than the way to the toolhead sensor"
+                        " ({path:.0f} mm), so the sensor probably doesn't"
+                        " detect this filament.".format(seen=best, path=path),
+                    )
+            if pushed >= self.toolhead_load_push_dist:
+                self._fail_toolhead_sensor(
+                    lane,
+                    " Pushed {dist:.0f} mm more than a normal load.".format(
+                        dist=pushed
+                    ),
+                )
+            step = self.PUSH_STEP
+            speed = self.toolhead_load_push_speed
+
+    def _encoder_travel(self, mark):
+        # filament moved at the encoder since mark, once the move is done
+        self.tr_toolhead.wait_moves()
+        if self.encoder_settle_time:
+            self.reactor.pause(
+                self.reactor.monotonic() + self.encoder_settle_time
+            )
+        return self.bowden_encoder.distance_since(mark)
 
     def _check_toolhead_clear(self, lane):
         # nothing of the new lane can be at the toolhead yet, and the unload

@@ -7045,6 +7045,19 @@ toolhead_unload_length:
 #   bowden encoder shows that the filament stopped (its tip caught on
 #   an edge), back off by fil_homing_retract_dist and try again, up to
 #   this many times. Requires bowden_encoder_pin. The default is 0.
+#toolhead_load_push_dist: 0
+#   If the toolhead sensor hasn't triggered after bowden_load_homing_dist,
+#   keep pushing in 50 mm steps, with the extruder synced, until it does,
+#   for up to this many mm more. For filament that slips at the drive
+#   gear, such as TPU. With bowden_encoder_pin the push stops early if
+#   the filament no longer gets further (after toolhead_load_retries
+#   back-offs), or if 100 mm more than the way to the toolhead sensor has
+#   gone by the encoder, and a bowden load that slipped is no longer an
+#   error by itself. A load that needed the extra push is not used to
+#   calibrate bowden_load_length. The default is 0 (off).
+#toolhead_load_push_speed:
+#   Speed (in mm/s) of that push. The default is 10, or
+#   toolhead_sense_speed if that is lower.
 #tail_purge_check_length: 50
 #   With bowden_encoder_pin and bowden_switch_sensor: the purge of a
 #   run-out tail is done in steps of this length (in mm), and stops
