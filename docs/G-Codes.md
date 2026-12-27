@@ -2292,6 +2292,17 @@ lane_spacing, as well as the min, endstop, and max positions of the
 selector motor. You will be guided through the selector calibration
 process via messages in the console.
 
+#### TR_SET_SOFT_LANE
+`TR_SET_SOFT_LANE LANE=<lane> [SOFT=0|1] [TEMP=220]`: Marks a lane as
+holding soft filament such as TPU, which a filament cutter can't cut
+and a toolhead sensor may not see. Unloads of that lane heat the nozzle
+to at least TEMP and always back the filament out of the extruder by
+soft_unload_length. With toolhead_load_push_dist and bowden_encoder_pin,
+a load counts as done once the encoder shows that the filament is past
+the toolhead sensor, even if the sensor didn't trigger. `SOFT=0` makes
+it a normal lane again. Saved across restarts. pre_unload_gcode can read
+`printer.trad_rack.soft_lanes` to skip the cut.
+
 #### TR_SET_HOTEND_LOAD_LENGTH
 `TR_SET_HOTEND_LOAD_LENGTH VALUE=<value>|ADJUST=<adjust>`: Sets the
 value of hotend_load_length, overriding its value from the

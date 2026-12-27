@@ -702,6 +702,7 @@ The following informatin is available in the
   filament. Updated live from the pin, without querying the endstop.
 - `toolhead_sensor`: Same for the toolhead filament sensor, or None if
   `toolhead_fil_sensor_pin` is not configured.
+- `soft_lanes`: List of the lanes marked with TR_SET_SOFT_LANE.
 - `synced_to_extruder`: Whether the filament driver is currently synced
   to the extruder.
 - `bowden_encoder_distance`: Filament distance (in mm, both

@@ -192,7 +192,11 @@ def rack(monkeypatch, world):
     rack.toolhead_load_retries = 0
     rack.toolhead_load_push_dist = 0.0
     rack.toolhead_load_push_speed = 10.0
-    rack.variables = {}
+    rack.encoder_load_edges = None
+    rack.selector_load_retries = 0
+    rack.soft_lanes = {}
+    rack.soft_unload_length = 62.5
+    rack.soft_unload_speed = 10.0
     rack.bowden_unload_retries = 0
     rack.toolhead_present = False
     rack.selector_present = True
@@ -437,11 +441,50 @@ def test_push_stops_when_stuck(rack, world):
 
 def test_push_stops_past_a_dead_sensor(rack, world):
     rack.toolhead_load_push_dist = 5000.0
-    rack.variables = {rack.VARS_ENCODER_LOAD_EDGES: 1200 / MM_PER_EDGE}
+    rack.encoder_load_edges = 1200 / MM_PER_EDGE
     with pytest.raises(trad_rack.TradRackLoadError, match="No trigger"):
         load(rack)
     assert "doesn't detect this filament" in infos(rack)
     assert world.pos <= 1500.0
+
+
+def test_soft_lane_loads_without_the_sensor(rack, world):
+    rack.toolhead_load_push_dist = 5000.0
+    rack.encoder_load_edges = 1600 / MM_PER_EDGE
+    rack.soft_lanes = {2: 220.0}
+    before = rack.bowden_load_length
+    load(rack)
+    assert rack.active_lane == 2
+    assert "counting it as loaded" in infos(rack)
+    # 10-60 mm past the sensor, then the extruder and hotend load
+    assert 1610.0 <= world.pos - 52.5 <= 1665.0
+    assert rack.bowden_load_length == before
+
+
+def test_good_load_is_remembered_for_soft_lanes(rack, world):
+    rack.toolhead_load_push_dist = 1500.0
+    world.homings = list(LOAD_HOMINGS)
+    load(rack)
+    assert abs(rack.encoder_load_edges * MM_PER_EDGE - 1215.0) < 3.0
+
+
+def test_selector_load_retried(rack):
+    rack.selector_load_retries = 2
+    del rack._load_selector
+    tries = []
+
+    def attempt(lane, user_load=False, gcmd=None):
+        tries.append(lane)
+        if len(tries) < 3:
+            raise CommandError("no trigger")
+
+    rack._try_load_selector = attempt
+    assert rack._load_selector(4, gcmd=GCMD) == 4
+    assert tries == [4, 4, 4]
+    tries.clear()
+    rack.selector_load_retries = 1
+    with pytest.raises(CommandError):
+        rack._load_selector(4, gcmd=GCMD)
 
 
 def test_push_stops_at_the_distance_limit(rack, world):
@@ -687,3 +730,24 @@ def test_belay_watch_reports_stuck_state_once():
     positions[0] = 300.0
     watch.update(0.0)
     assert reports == [(105.0, True)]
+
+
+@pytest.mark.parametrize(
+    "temp, target, expected", [(20.0, 0.0, 220.0), (250.0, 250.0, None)]
+)
+def test_soft_lane_unloads_hot_and_backs_out(
+    rack, world, temp, target, expected
+):
+    # the sensor never sees the filament, and the lane needs no cut
+    rack.unload_requires_heat = False
+    rack.soft_lanes = {1: 220.0}
+    rack.heater.get_temp = lambda t: (temp, target)
+    heated = []
+    rack.printer.lookup_object = lambda name: SimpleNamespace(
+        set_temperature=lambda h, t, wait, gcmd: heated.append((t, wait))
+    )
+    world.homings = [0.0, None]
+    rack._unload_toolhead(gcmd=GCMD)
+    assert heated == ([(expected, True)] if expected else [])
+    assert ("move", -62.5, 1.0) in world.motions
+    assert ("event", "trad_rack:unload_complete") in rack.events

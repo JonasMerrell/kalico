@@ -7058,6 +7058,17 @@ toolhead_unload_length:
 #toolhead_load_push_speed:
 #   Speed (in mm/s) of that push. The default is 10, or
 #   toolhead_sense_speed if that is lower.
+#selector_load_retries: 0
+#   If a lane's filament doesn't reach the selector sensor, raise and
+#   lower the drive gear and push again, up to this many times. The
+#   default is 0; at most 5.
+#soft_unload_length:
+#   Lanes marked with TR_SET_SOFT_LANE: how far (in mm) the extruder
+#   always backs the filament out during an unload, whatever the toolhead
+#   sensor reads. The default is extruder_load_length +
+#   hotend_load_length + 10.
+#soft_unload_speed: 10
+#   Speed (in mm/s) of that move. The default is 10.
 #tail_purge_check_length: 50
 #   With bowden_encoder_pin and bowden_switch_sensor: the purge of a
 #   run-out tail is done in steps of this length (in mm), and stops

@@ -31,10 +31,12 @@ class TradRack:
     VARS_HEATER_TARGET = "tr_last_heater_target"
     VARS_ACTIVE_LANE = "tr_active_lane"
     VARS_ENCODER_LOAD_EDGES = "tr_encoder_load_edges"
+    VARS_SOFT_LANES = "tr_soft_lanes"
 
     # push to the toolhead sensor (toolhead_load_push_dist), all in mm
     PUSH_STEP = 50.0
     PUSH_MIN_PROGRESS = 5.0  # less than this per step: the filament is stuck
+    SOFT_PAST_SENSOR = 10.0  # soft lanes: this far past counts as loaded
     PUSH_PAST_SENSOR = 100.0  # this far past the sensor: it doesn't work
 
     # gcode states
@@ -322,6 +324,20 @@ class TradRack:
                 "toolhead_load_retries requires bowden_encoder_pin (a retry is"
                 " only made when the encoder shows the filament got stuck)"
             )
+        self.selector_load_retries = config.getint(
+            "selector_load_retries", 0, minval=0, maxval=5
+        )
+        # lanes with soft filament (TPU): lane -> unload temperature
+        self.soft_lanes = {}
+        self.soft_unload_length = config.getfloat(
+            "soft_unload_length",
+            self.extruder_load_length + self.hotend_load_length + 10.0,
+            above=0.0,
+        )
+        self.soft_unload_speed = config.getfloat(
+            "soft_unload_speed", 10.0, above=0.0
+        )
+        self.encoder_load_edges = None
         self.toolhead_load_push_dist = config.getfloat(
             "toolhead_load_push_dist", 0.0, minval=0.0
         )
@@ -466,6 +482,11 @@ class TradRack:
             "TR_RESET_ACTIVE_LANE",
             self.cmd_TR_RESET_ACTIVE_LANE,
             desc=self.cmd_TR_RESET_ACTIVE_LANE_help,
+        )
+        self.gcode.register_command(
+            "TR_SET_SOFT_LANE",
+            self.cmd_TR_SET_SOFT_LANE,
+            desc=self.cmd_TR_SET_SOFT_LANE_help,
         )
         self.gcode.register_command(
             "TR_RESUME", self.cmd_TR_RESUME, desc=self.cmd_TR_RESUME_help
@@ -623,6 +644,17 @@ class TradRack:
         # load last heater target
         self.last_heater_target = self.variables.get(
             self.VARS_HEATER_TARGET, 0.0
+        )
+
+        # load soft lanes and the encoder distance to the toolhead sensor
+        self.soft_lanes = {
+            int(lane): float(temp)
+            for lane, temp in self.variables.get(
+                self.VARS_SOFT_LANES, {}
+            ).items()
+        }
+        self.encoder_load_edges = self.variables.get(
+            self.VARS_ENCODER_LOAD_EDGES
         )
 
     def handle_runout(self, eventtime):
@@ -1075,6 +1107,30 @@ class TradRack:
 
         # notify active lane was set without loading the toolhead
         self.printer.send_event("trad_rack:forced_active_lane")
+
+    cmd_TR_SET_SOFT_LANE_help = (
+        "Mark a lane as holding soft filament (TPU) that can't be cut"
+    )
+
+    def cmd_TR_SET_SOFT_LANE(self, gcmd):
+        lane = gcmd.get_int("LANE", None)
+        self._check_lane_valid(lane)
+        if gcmd.get_int("SOFT", 1, minval=0, maxval=1):
+            heater = self.toolhead.get_extruder().get_heater()
+            self.soft_lanes[lane] = gcmd.get_float(
+                "TEMP", 220.0, minval=heater.min_extrude_temp
+            )
+            gcmd.respond_info(
+                "Lane %d: soft filament, unloaded hot (%.0fC) without cutting"
+                % (lane, self.soft_lanes[lane])
+            )
+        else:
+            self.soft_lanes.pop(lane, None)
+            gcmd.respond_info("Lane %d: normal filament" % lane)
+        gcmd.run_script(
+            'SAVE_VARIABLE VARIABLE=%s VALUE="%s"'
+            % (self.VARS_SOFT_LANES, self.soft_lanes)
+        )
 
     cmd_TR_RESET_ACTIVE_LANE_help = (
         "Resets active lane to None to indicate the toolhead is not loaded"
@@ -2030,6 +2086,22 @@ class TradRack:
         return lane
 
     def _do_load_selector(self, lane, user_load=False, *, gcmd):
+        # lifting the drive gear off the filament and lowering it again gives
+        # it a fresh grip if it only slipped
+        retries = 0 if user_load else self.selector_load_retries
+        for attempt in range(1, retries + 1):
+            try:
+                return self._try_load_selector(lane, gcmd=gcmd)
+            except self.printer.command_error:
+                self.gcode.respond_info(
+                    "Lane {lane}: filament did not reach the selector sensor."
+                    " Gripping it again and retrying ({n} of {m}).".format(
+                        lane=lane, n=attempt, m=retries
+                    )
+                )
+        return self._try_load_selector(lane, user_load, gcmd=gcmd)
+
+    def _try_load_selector(self, lane, user_load=False, *, gcmd):
         # move selector
         self._go_to_lane(lane)
 
@@ -2251,8 +2323,15 @@ class TradRack:
         # (cold_unload_moves_extruder: True) the cut-off piece is still in the
         # gears, so the extruder turns with the filament driver, with cold
         # extrusion allowed for the unload only.
+        # Soft filament can't be cut: it is pulled out of the nozzle whole,
+        # so it always needs heat.
         cold = False
-        if self._unload_needs_heat(min_temp, exact_temp):
+        soft_temp = self.soft_lanes.get(self.curr_lane)
+        if soft_temp is not None:
+            self._heat_for_soft_unload(
+                soft_temp, min_temp, exact_temp, gcmd=gcmd
+            )
+        elif self._unload_needs_heat(min_temp, exact_temp):
             self._wait_for_heater_temp(gcmd, min_temp, exact_temp)
         else:
             cold = not self._extruder_can_extrude()
@@ -2312,8 +2391,14 @@ class TradRack:
         # get filament out of the extruder
         self._reset_fil_driver()
         pos = self.tr_toolhead.get_position()
-        pos[1] -= self.toolhead_unload_length
-        self.tr_toolhead.move(pos, self.toolhead_unload_speed)
+        if soft_temp is not None:
+            # the toolhead sensor may not see soft filament, so always back
+            # it out of the extruder gears
+            pos[1] -= max(self.soft_unload_length, self.toolhead_unload_length)
+            self.tr_toolhead.move(pos, self.soft_unload_speed)
+        else:
+            pos[1] -= self.toolhead_unload_length
+            self.tr_toolhead.move(pos, self.toolhead_unload_speed)
 
         # unsync extruder from filament driver
         self.tr_toolhead.wait_moves()
@@ -2423,6 +2508,17 @@ class TradRack:
 
         # notify toolhead unload complete
         self.printer.send_event("trad_rack:unload_complete")
+
+    def _heat_for_soft_unload(self, soft_temp, min_temp, exact_temp, *, gcmd):
+        heater = self.toolhead.get_extruder().get_heater()
+        temp, target = heater.get_temp(self.reactor.monotonic())
+        want = exact_temp or max(soft_temp, min_temp)
+        if not exact_temp and temp >= want - 5.0:
+            return
+        pheaters = self.printer.lookup_object("heaters")
+        pheaters.set_temperature(
+            heater, want if exact_temp else max(want, target), True, gcmd
+        )
 
     def _unload_needs_heat(self, min_temp=0.0, exact_temp=0.0):
         return self.unload_requires_heat or min_temp > 0.0 or exact_temp > 0.0
@@ -2668,7 +2764,7 @@ class TradRack:
             travel = best = encoder.distance_since(load_mark)
         path = None
         if load_mark is not None:
-            edges = self.variables.get(self.VARS_ENCODER_LOAD_EDGES)
+            edges = self.encoder_load_edges
             if encoder is not None and edges:
                 path = edges * encoder.mm_per_edge
             else:
@@ -2701,11 +2797,14 @@ class TradRack:
                         pushed,
                     )
                     if not stalls:
+                        self.encoder_load_edges = round(
+                            travel / encoder.mm_per_edge
+                        )
                         gcmd.run_script(
                             "SAVE_VARIABLE VARIABLE=%s VALUE=%d"
                             % (
                                 self.VARS_ENCODER_LOAD_EDGES,
-                                round(travel / encoder.mm_per_edge),
+                                self.encoder_load_edges,
                             )
                         )
                 return trigpos
@@ -2760,6 +2859,18 @@ class TradRack:
                     pos[1] -= self.fil_homing_retract_dist
                     self.tr_toolhead.move(pos, self.toolhead_sense_speed)
                     travel -= self._encoder_travel(mark)
+                if (
+                    path is not None
+                    and lane in self.soft_lanes
+                    and best >= path + self.SOFT_PAST_SENSOR
+                ):
+                    self.gcode.respond_info(
+                        "Lane {lane}: the toolhead sensor didn't see this soft"
+                        " filament, but {seen:.0f} mm went by the bowden"
+                        " encoder ({path:.0f} mm to the sensor): counting it"
+                        " as loaded.".format(lane=lane, seen=best, path=path)
+                    )
+                    return self.tr_toolhead.get_position()
                 if path is not None and best > path + self.PUSH_PAST_SENSOR:
                     self._fail_toolhead_sensor(
                         lane,
@@ -3347,6 +3458,7 @@ class TradRack:
                 if self.toolhead_tail_sensor is None
                 else self.toolhead_tail_sensor.filament_present
             ),
+            "soft_lanes": sorted(self.soft_lanes),
             "synced_to_extruder": self.is_fil_driver_synced(),
         }
 

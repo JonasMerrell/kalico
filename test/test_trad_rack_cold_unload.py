@@ -99,6 +99,7 @@ def rack(monkeypatch):
     rack.bowden_encoder = None
     rack.bowden_switch = None
     rack.encoder_blind_length = 0.0
+    rack.soft_lanes = {}
     rack._query_selector_sensor = lambda: True
     rack._query_toolhead_sensor = lambda: True
     rack._can_lower_servo = lambda: True
