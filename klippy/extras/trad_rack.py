@@ -858,6 +858,9 @@ class TradRack:
             stepper_enable = self.printer.lookup_object("stepper_enable")
             enable = stepper_enable.lookup_enable(SELECTOR_STEPPER_NAME)
             enable.motor_disable(print_time)
+            # home_rails() already marked the selector as homed at an assumed
+            # position
+            self.tr_kinematics.note_selector_not_homed()
             raise
 
         # unmark selector position as uncertain
@@ -3403,6 +3406,9 @@ class TradRack:
 
     # other resume helper functions
     def _set_up_resume_and_pause(self, resume_type, resume_kwargs, gcmd):
+        # a cancelled print must not leave anything to resume
+        self.gcode.check_abort()
+
         # clear the resume stack if the print is not paused
         # (if the stack is not already empty but the print is not paused, then
         # the user likely resumed the print manually without using TR_RESUME, so
@@ -3589,6 +3595,9 @@ class TradRackKinematics:
             rail.set_position(newpos)
             if i in homing_axes:
                 self.limits[i] = rail.get_range()
+
+    def note_selector_not_homed(self):
+        self.limits[0] = (1.0, -1.0)
 
     def home_axis(self, homing_state, axis, rail):
         # Determine movement

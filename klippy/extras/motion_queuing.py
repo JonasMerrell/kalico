@@ -303,8 +303,9 @@ class PrinterMotionQueuing:
         self._advance_flush_time(start_time - SDS_CHECK_TIME, start_time)
         # Flush in segments until drip_completion signal
         flush_time = start_time
+        gcode = self.printer.lookup_object("gcode")
         while flush_time < end_time:
-            if drip_completion.test():
+            if drip_completion.test() or gcode.is_aborting():
                 break
             curtime = self.reactor.monotonic()
             est_print_time = self.mcu.estimated_print_time(curtime)
