@@ -278,6 +278,10 @@ class GCodeCommand:
         """Release the shared G-code mutex until the context exits."""
         return self._context.release()
 
+    def owns_mutex(self) -> bool:
+        """Whether this command runs inside a script holding the mutex."""
+        return self._context.owns_mutex()
+
     def run_without_gcode_lock(self, callback, *args, **kwargs):
         """Run a callback while this command's G-code mutex is released."""
         with self.without_lock():
@@ -426,6 +430,11 @@ class GCodeDispatch:
         self._interrupt_token = InterruptToken(
             printer.get_reactor(), printer.is_shutdown
         )
+        # Set while the command holding the mutex is being aborted
+        self._abort_reason = None
+        self.abort_count = 0
+        # Whether the mutex is held by a script (and not by other code)
+        self._script_running = False
         # Register commands needed before config file is loaded
         handlers = [
             "M110",
@@ -459,6 +468,30 @@ class GCodeDispatch:
             self.printer.get_reactor(), self.printer.is_shutdown
         )
         token.interrupt(error)
+
+    def abort(self, reason="Command aborted"):
+        """Stop whatever currently holds the G-code mutex.
+
+        Waits are interrupted, homing/probing moves end early, and every
+        further command or toolhead move raises an error until the running
+        script has unwound and released the mutex. Scripts waiting for the
+        mutex are not affected. Moves that are already queued still finish.
+        Returns False if nothing was running.
+        """
+        if not self._script_running:
+            return False
+        if self._abort_reason is None:
+            self._abort_reason = reason
+            self.abort_count += 1
+        self.interrupt(WaitInterruption(reason))
+        return True
+
+    def is_aborting(self):
+        return self._abort_reason is not None
+
+    def check_abort(self):
+        if self._abort_reason is not None:
+            raise WaitInterruption(self._abort_reason)
 
     def is_traditional_gcode(self, cmd):
         # A "traditional" g-code command is a letter and followed by a number
@@ -572,53 +605,63 @@ class GCodeDispatch:
     args_r = re.compile("([A-Z_]+|[A-Z*])")
 
     def _process_commands(self, commands, ack_callback, context: GCodeContext):
+        releases_mutex = not context.owns_mutex()
         with context.manage():
-            for line in commands:
-                # Ignore comments and leading/trailing spaces
-                line = origline = line.strip()
-                cpos = line.find(";")
-                if cpos >= 0:
-                    line = line[:cpos]
-                # Break line into parts and determine command
-                parts = self.args_r.split(line.upper())
-                if "".join(parts[:2]) == "N":
-                    # Skip line number at start of command
-                    cmd = "".join(parts[3:5]).strip()
-                else:
-                    cmd = "".join(parts[:3]).strip()
-                if cmd == "RETURN" and context.is_nested():
-                    return
-                params = {
-                    parts[i]: parts[i + 1].strip()
-                    for i in range(1, len(parts), 2)
-                }
+            try:
+                self._run_commands(commands, ack_callback, context)
+            finally:
+                if releases_mutex and context.owns_mutex():
+                    # The aborted script has unwound
+                    self._abort_reason = None
+                    self._script_running = False
+
+    def _run_commands(self, commands, ack_callback, context: GCodeContext):
+        for line in commands:
+            # Ignore comments and leading/trailing spaces
+            line = origline = line.strip()
+            cpos = line.find(";")
+            if cpos >= 0:
+                line = line[:cpos]
+            # Break line into parts and determine command
+            parts = self.args_r.split(line.upper())
+            if "".join(parts[:2]) == "N":
+                # Skip line number at start of command
+                cmd = "".join(parts[3:5]).strip()
+            else:
+                cmd = "".join(parts[:3]).strip()
+            if cmd == "RETURN" and context.is_nested():
+                return
+            params = {
+                parts[i]: parts[i + 1].strip() for i in range(1, len(parts), 2)
+            }
+            try:
+                if cmd not in self.gcode_lockfree and not context.owns_mutex():
+                    context.acquire_mutex()
+                    self._script_running = True
+                if context.owns_mutex():
+                    self.check_abort()
+                scope = GCodeContextScope(context, self.get_interrupt_token())
                 try:
-                    if (
-                        cmd not in self.gcode_lockfree
-                        and not context.owns_mutex()
-                    ):
-                        context.acquire_mutex()
-                    scope = GCodeContextScope(
-                        context, self.get_interrupt_token()
+                    gcmd = GCodeCommand(
+                        self, cmd, origline, params, ack_callback, scope
                     )
-                    try:
-                        gcmd = GCodeCommand(
-                            self, cmd, origline, params, ack_callback, scope
-                        )
-                        handler = self.gcode_handlers.get(cmd, self.cmd_default)
-                        handler(gcmd)
-                    finally:
-                        scope.invalidate()
-                except self.error as e:
-                    self._respond_error(str(e))
-                    self.printer.send_event("gcode:command_error")
+                    handler = self.gcode_handlers.get(cmd, self.cmd_default)
+                    handler(gcmd)
+                finally:
+                    scope.invalidate()
+            except self.error as e:
+                if self.is_aborting() and context.owns_mutex():
+                    # abort() was requested, so this isn't a fault
                     raise
-                except:
-                    msg = 'Internal error on command:"%s"' % (cmd,)
-                    logging.exception(msg)
-                    self.printer.invoke_shutdown(msg)
-                    self._respond_error(msg)
-                    raise
+                self._respond_error(str(e))
+                self.printer.send_event("gcode:command_error")
+                raise
+            except:
+                msg = 'Internal error on command:"%s"' % (cmd,)
+                logging.exception(msg)
+                self.printer.invoke_shutdown(msg)
+                self._respond_error(msg)
+                raise
 
     def run_script_from_command(self, script, gcmd=None):
         """Use the command context, or the legacy escape hatch when omitted."""

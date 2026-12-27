@@ -14,6 +14,7 @@ class PauseResume:
         self.is_paused = False
         self.sd_paused = False
         self.pause_command_sent = False
+        self.cancelling = False
         self.printer.register_event_handler(
             "klippy:connect", self.handle_connect
         )
@@ -31,6 +32,12 @@ class PauseResume:
             self.cmd_CANCEL_PRINT,
             desc=self.cmd_CANCEL_PRINT_help,
         )
+        self.gcode.register_command(
+            "CANCEL_NOW",
+            self.cmd_CANCEL_NOW,
+            desc=self.cmd_CANCEL_NOW_help,
+            lockfree=True,
+        )
         webhooks = self.printer.lookup_object("webhooks")
         webhooks.register_endpoint(
             "pause_resume/cancel", self._handle_cancel_request
@@ -46,7 +53,31 @@ class PauseResume:
         self.v_sd = self.printer.lookup_object("virtual_sdcard", None)
 
     def _handle_cancel_request(self, web_request):
-        self.gcode.run_script("CANCEL_PRINT")
+        self.cancel_now()
+
+    def cancel_now(self):
+        """Abort the running command, then run CANCEL_PRINT."""
+        if self.cancelling:
+            # Don't abort the CANCEL_PRINT of an earlier request
+            self.gcode.respond_info("Already cancelling the print")
+            return
+        self.cancelling = True
+        try:
+            if self.gcode.abort("Print cancelled"):
+                self.gcode.respond_info("Cancelling now")
+            heaters = self.printer.lookup_object("heaters", None)
+            if heaters is not None:
+                heaters.turn_off_all_heaters()
+            try:
+                self.gcode.run_script("CANCEL_PRINT")
+            finally:
+                # The file must not continue if a CANCEL_PRINT macro failed
+                if self.v_sd is not None and self.v_sd.file_path() is not None:
+                    self.v_sd.do_cancel()
+                    self.is_paused = self.pause_command_sent = False
+                    self.sd_paused = False
+        finally:
+            self.cancelling = False
 
     def _handle_pause_request(self, web_request):
         self.gcode.run_script("PAUSE")
@@ -122,6 +153,17 @@ class PauseResume:
         else:
             gcmd.respond_info("action:cancel")
         self.cmd_CLEAR_PAUSE(gcmd)
+
+    cmd_CANCEL_NOW_help = (
+        "Abort the running command and cancel the print without waiting"
+    )
+
+    def cmd_CANCEL_NOW(self, gcmd):
+        if gcmd.owns_mutex():
+            # Called from a macro or the print file: nothing to interrupt
+            gcmd.run_script("CANCEL_PRINT")
+            return
+        self.cancel_now()
 
 
 def load_config(config):

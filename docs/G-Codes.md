@@ -1636,7 +1636,19 @@ PAUSE. It is recommended to add this to your start gcode to make sure
 the paused state is fresh for each print.
 
 #### CANCEL_PRINT
-`CANCEL_PRINT`: Cancels the current print.
+`CANCEL_PRINT`: Cancels the current print. When sent as a command it
+waits for the running command (for example a whole `START_PRINT` macro)
+to finish first.
+
+#### CANCEL_NOW
+`CANCEL_NOW`: Cancels the current print without waiting. The heaters are
+turned off, the running command or macro is aborted (temperature waits,
+dwells and homing or probing moves end early), and then `CANCEL_PRINT`
+is run. Moves that are already queued, normally up to about 2 seconds
+or one single long move, still finish. The printer stays ready, but an
+axis has to be homed again if its homing was interrupted. The
+`pause_resume/cancel` API endpoint (the cancel button of web interfaces)
+does the same.
 
 ### [print_stats]
 

@@ -501,6 +501,7 @@ class ToolHead:
             last_move.limit_next_junction_speed(speed)
 
     def move(self, newpos, speed):
+        self.printer.lookup_object("gcode").check_abort()
         move = Move(self, self.commanded_pos, newpos, speed)
         if not move.move_d:
             return
@@ -729,6 +730,12 @@ class ToolHeadCommandHelper:
     def cmd_G4(self, gcmd):
         # Dwell
         delay = gcmd.get_float("P", 0.0, minval=0.0) / 1000.0
+        # Queue long dwells in pieces so that an abort can end them early
+        gcode = self.printer.lookup_object("gcode")
+        while delay > 1.0:
+            self.toolhead.dwell(0.5)
+            gcode.check_abort()
+            delay -= 0.5
         self.toolhead.dwell(delay)
 
     def cmd_M400(self, gcmd):

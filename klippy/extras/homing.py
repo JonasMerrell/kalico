@@ -212,6 +212,8 @@ class HomingMove:
         except self.printer.command_error as e:
             if error is None:
                 error = str(e)
+        # An aborted move ended early, so its result can't be used
+        self.printer.lookup_object("gcode").check_abort()
         if error is not None:
             raise self.printer.command_error(error)
         return trigpos

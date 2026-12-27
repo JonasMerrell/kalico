@@ -321,9 +321,15 @@ class VirtualSD:
             else:
                 next_file_position = self.file_position + len(line) + 1
             self.next_file_position = next_file_position
+            abort_count = self.gcode.abort_count
             try:
                 self.gcode.run_script(line)
             except self.gcode.error as e:
+                if self.gcode.abort_count != abort_count:
+                    # Aborted by a cancel request, which is waiting for the
+                    # mutex and stops this loop through do_cancel()
+                    self.cmd_from_sd = False
+                    continue
                 error_message = str(e)
                 try:
                     self.gcode.run_script(self.on_error_gcode.render())
