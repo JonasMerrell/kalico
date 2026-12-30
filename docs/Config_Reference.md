@@ -7103,6 +7103,18 @@ toolhead_unload_length:
 #pre_load_gcode:
 #   Gcode command template that is run before the toolhead is
 #   loaded. The default is to run no extra commands.
+#toolhead_sensor_gcode:
+#   Gcode command template that is run in the middle of a toolhead
+#   load: after the filament has reached the toolhead sensor and moved
+#   toolhead_sensor_gcode_dist further, before the rest of the extruder
+#   and hotend load. Can be used to load through the bowden tube where
+#   it is straight and then move over a purge bucket. It must not
+#   extrude: the extruder is synced to the filament driver at that
+#   point. The default is to run no extra commands and not to stop.
+#toolhead_sensor_gcode_dist: 0
+#   How far (in mm) past the toolhead sensor the filament is moved
+#   before toolhead_sensor_gcode is run. This is part of
+#   extruder_load_length, not added to it. The default is 0.
 #post_load_gcode:
 #   Gcode command template that is run after the toolhead is
 #   loaded. The default is to run no extra commands.

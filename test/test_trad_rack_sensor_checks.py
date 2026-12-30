@@ -130,6 +130,8 @@ def rack(monkeypatch, world):
         world.extruder_pos += rack.purge_length
         world.drive(rack.purge_length, "purge")
 
+    rack.toolhead_sensor_macro = None
+    rack.toolhead_sensor_gcode_dist = 0.0
     rack.purge_length = 0.0
     rack.post_load_macro = SimpleNamespace(run_gcode=purge)
     rack.toolhead_fil_endstops = TOOLHEAD_SENSOR
@@ -284,6 +286,35 @@ def test_load_with_all_sensors_ok(rack, world):
     load(rack)
     assert rack.active_lane == 2
     assert ("post load",) in rack.events
+
+
+@pytest.mark.parametrize("dist", [0.0, 10.0, 42.5])
+def test_toolhead_sensor_gcode_runs_just_past_the_sensor(rack, world, dist):
+    seen = []
+
+    def run_gcode(gcmd):
+        seen.append((world.pos, rack.extruder_sync_manager.synced))
+
+    rack.toolhead_sensor_macro = SimpleNamespace(run_gcode=run_gcode)
+    rack.toolhead_sensor_gcode_dist = dist
+    world.homings = list(LOAD_HOMINGS)
+    load(rack)
+    # 42.5 + 10 mm are left after the sensor, with or without the stop
+    assert seen == [(world.pos - 52.5 + dist, "extruder")]
+    assert rack.active_lane == 2
+
+
+def test_toolhead_sensor_gcode_error_unsyncs_the_extruder(rack, world):
+    def run_gcode(gcmd):
+        raise CommandError("Must home axis first")
+
+    rack.toolhead_sensor_macro = SimpleNamespace(run_gcode=run_gcode)
+    world.homings = list(LOAD_HOMINGS)
+    with pytest.raises(CommandError, match="Must home"):
+        load(rack)
+    assert rack.extruder_sync_manager.synced is None
+    assert rack.events[-1] == ("servo up",)
+    assert ("post load",) not in rack.events
 
 
 def test_stuck_stub_in_toolhead_stops_before_the_load(rack, world):

@@ -412,6 +412,17 @@ class TradRack:
         self.pre_load_macro = gcode_macro.load_template(
             config, "pre_load_gcode", ""
         )
+        self.toolhead_sensor_macro = None
+        if config.get("toolhead_sensor_gcode", None) is not None:
+            self.toolhead_sensor_macro = gcode_macro.load_template(
+                config, "toolhead_sensor_gcode"
+            )
+        self.toolhead_sensor_gcode_dist = config.getfloat(
+            "toolhead_sensor_gcode_dist",
+            default=0.0,
+            minval=0.0,
+            maxval=self.extruder_load_length,
+        )
         self.post_load_macro = gcode_macro.load_template(
             config, "post_load_gcode", ""
         )
@@ -1947,7 +1958,15 @@ class TradRack:
         self._reset_fil_driver()
         hotend_mark = self._encoder_mark()
         pos = self.tr_toolhead.get_position()
-        pos[1] += extruder_load_length
+        extruder_load_end = pos[1] + extruder_load_length
+        if self.toolhead_sensor_macro is not None:
+            # stop just past the toolhead sensor for the custom gcode
+            dist = min(self.toolhead_sensor_gcode_dist, extruder_load_length)
+            if dist:
+                pos[1] += dist
+                self.tr_toolhead.move(pos, self.extruder_load_speed)
+            self._run_toolhead_sensor_macro(gcmd)
+        pos[1] = extruder_load_end
         self.tr_toolhead.move(pos, self.extruder_load_speed)
 
         # load filament into hotend
@@ -2663,6 +2682,19 @@ class TradRack:
         self.retry_lane = lane
         self.gcode.respond_info(msg)
         raise TradRackLoadError("Failed to load lane %d: %s" % (lane, msg))
+
+    def _run_toolhead_sensor_macro(self, gcmd):
+        # the extruder is synced to the filament driver here, so the gcode
+        # can move the toolhead but not the extruder
+        self.tr_toolhead.wait_moves()
+        try:
+            self.toolhead_sensor_macro.run_gcode(gcmd)
+            self.toolhead.wait_moves()
+        except Exception:
+            self._raise_servo()
+            self.extruder_sync_manager.unsync()
+            raise
+        self.tr_toolhead.wait_moves()
 
     def _extruder_position(self):
         self.toolhead.wait_moves()
